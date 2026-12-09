@@ -56,9 +56,14 @@ const (
 	updateViaDirect = "direct"
 )
 
+// Subscription.Kind: empty means nodes are downloaded from URL; subKindManual is the
+// single group that holds nodes the user pasted as share links (it has no URL).
+const subKindManual = "manual"
+
 type Subscription struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
+	Kind          string    `json:"kind,omitempty"`
 	URL           string    `json:"url"`
 	UserAgent     string    `json:"userAgent,omitempty"`
 	IntervalHours int       `json:"intervalHours"` // 0 = manual updates only
@@ -86,6 +91,17 @@ type State struct {
 	ClashSecret   string          `json:"clashSecret"`
 
 	RuleSetsUpdatedAt time.Time `json:"ruleSetsUpdatedAt"`
+}
+
+func (s *Subscription) isManual() bool { return s.Kind == subKindManual }
+
+func (s *State) manualGroup() *Subscription {
+	for _, sub := range s.Subscriptions {
+		if sub.isManual() {
+			return sub
+		}
+	}
+	return nil
 }
 
 func (s *State) findSubscription(id string) *Subscription {

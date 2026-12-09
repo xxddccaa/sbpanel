@@ -48,6 +48,8 @@ func (s *Server) Handler() http.Handler {
 		"DELETE /api/subscriptions/{id}":      s.handleDeleteSubscription,
 		"POST /api/subscriptions/{id}/update": s.handleUpdateSubscription,
 		"POST /api/subscriptions/update-all":  s.handleUpdateAll,
+		"POST /api/nodes/import":              s.handleImportNodes,
+		"POST /api/nodes/delete":              s.handleDeleteNode,
 		"POST /api/select":                    s.handleSelect,
 		"POST /api/core/{action}":             s.handleCore,
 		"POST /api/delay-test":                s.handleDelayTest,
@@ -218,6 +220,36 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, r *http.Request) {
 		lines = append(lines, name+": "+message)
 	}
 	writeError(w, http.StatusBadGateway, strings.Join(lines, "\n"))
+}
+
+func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Links string `json:"links"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	ctx, cancel := actionContext(r)
+	defer cancel()
+	result, err := s.app.ImportLinks(ctx, body.Links)
+	if err != nil {
+		respond(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SubID string `json:"subId"`
+		Tag   string `json:"tag"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	ctx, cancel := actionContext(r)
+	defer cancel()
+	respond(w, s.app.DeleteNode(ctx, body.SubID, body.Tag))
 }
 
 func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {

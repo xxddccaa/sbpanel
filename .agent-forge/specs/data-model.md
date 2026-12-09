@@ -64,7 +64,7 @@
 | `BypassChina` | `bypassChina` | `false` | 开启前须确保 `geosite-cn.srs` 与 `geoip-cn.srs` 已就绪 |
 
 ### `Subscription`、`Node` 与 `NodeRef`
-- **`Subscription`**：`id`（10 位随机小写串）、`name`（全局去重）、`url`（唯一校验，含敏感密钥）、`userAgent`、`intervalHours`（`0..720`，默认 `0` 手动）、`updateVia`（`auto` / `proxy` / `direct`，兼容迁移旧字段 `viaProxy`）、`updatedVia`、`updatedAt`、`attemptedAt`、`lastError`、`nodes`。
+- **`Subscription`**：`id`（10 位随机小写串）、`name`（全局去重）、`kind`（空 = 订阅地址；`manual` = 粘贴分享链接的“手动添加”组，全局至多一个，`url` 为空，不参与更新/定时/编辑）、`url`（唯一校验，含敏感密钥）、`userAgent`、`intervalHours`（`0..720`，默认 `0` 手动）、`updateVia`（`auto` / `proxy` / `direct`，兼容迁移旧字段 `viaProxy`）、`updatedVia`、`updatedAt`、`attemptedAt`、`lastError`、`nodes`。
 - **`Node`**：`tag`、`type`、`server`、`port`、`helper`（若被同订阅其他节点的 `detour` 引用则为 `true`，不可单独选择）、`raw`（原样压缩保存的 sing-box outbound JSON）。
 - **`NodeRef`**：`{ subId, tag }`，独立于生成配置中去重后的最终 tag，保证跨订阅重名或部分节点被剔除时选中状态不漂移。
 

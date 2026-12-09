@@ -76,7 +76,7 @@ func describeUnsupportedFormat(text []byte) error {
 	case strings.Contains(lower, "proxies:"):
 		return errors.New("这是 Clash 格式的订阅，目前只支持 sing-box 格式。可以把 User-Agent 设为 sing-box 再试，或换成 sing-box 格式的订阅地址")
 	case strings.Contains(lower, "://"):
-		return errors.New("这是分享链接（vless:// 等）格式的订阅，目前只支持 sing-box 格式。fscarmen 脚本的订阅请用 /<UUID>/sing-box 地址")
+		return errors.New("这是分享链接（vless:// 等）格式的订阅，目前只支持 sing-box 格式。fscarmen 脚本的订阅请用 /<UUID>/sing-box 地址；只有单条节点链接的话，用“添加节点链接”直接粘贴")
 	}
 	return errors.New("无法识别的订阅格式，目前只支持 sing-box JSON")
 }

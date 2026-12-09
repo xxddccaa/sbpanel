@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -43,9 +45,16 @@ type App struct {
 	// applyMu serialises every change that rebuilds the config or restarts the core.
 	applyMu sync.Mutex
 
-	mu        sync.Mutex
-	excluded  map[nodeKey]string
-	tags      map[nodeKey]string
+	mu       sync.Mutex
+	excluded map[nodeKey]string
+	tags     map[nodeKey]string
+	// nodeGen counts changes of the node outbounds the core runs (tags and settings). A
+	// delay request names a sing-box tag, and any config in between may have given that
+	// tag, or the server behind it, to something else - even if the original comes back
+	// before the result is stored. Changes that leave the outbounds alone (switching the
+	// selected node, a kernel restart) do not count.
+	nodeGen   uint64
+	nodePrint string
 	delays    map[nodeKey]delayResult
 	updating  map[string]bool
 	lastApply string
@@ -98,6 +107,11 @@ func (a *App) apply(ctx context.Context, restart bool) error {
 	a.excluded = excluded
 	if built != nil {
 		a.tags = built.Tags
+		a.noteNodeOutbounds(built.NodeFingerprint)
+	} else if errors.Is(err, errNoNodes) {
+		// Stale tags would let Select accept a node that was just removed.
+		a.tags = map[nodeKey]string{}
+		a.noteNodeOutbounds("")
 	}
 	a.lastApply = ""
 	if err != nil && !errors.Is(err, errNoNodes) {
@@ -281,6 +295,9 @@ func (a *App) EditSubscription(ctx context.Context, id string, input Subscriptio
 		if sub == nil {
 			return errNotFound
 		}
+		if sub.isManual() {
+			return errManualGroup
+		}
 		urlChanged = sub.URL != input.URL || sub.UserAgent != input.UserAgent
 		sub.Name = uniqueSubscriptionName(state, input.Name, id)
 		sub.URL = input.URL
@@ -297,7 +314,10 @@ func (a *App) EditSubscription(ctx context.Context, id string, input Subscriptio
 	return a.UpdateSubscription(ctx, id)
 }
 
-var errNotFound = errors.New("找不到这个订阅")
+var (
+	errNotFound    = errors.New("找不到这个订阅")
+	errManualGroup = errors.New("手动添加的节点没有订阅地址，不能更新或编辑")
+)
 
 func (a *App) DeleteSubscription(ctx context.Context, id string) error {
 	return a.mutate(ctx, true, func(state *State) error {
@@ -338,6 +358,9 @@ func (a *App) UpdateSubscription(ctx context.Context, id string) error {
 	sub := state.findSubscription(id)
 	if sub == nil {
 		return errNotFound
+	}
+	if sub.isManual() {
+		return errManualGroup
 	}
 	routes, err := a.subscriptionRoutes(sub.UpdateVia)
 	if err != nil {
@@ -427,6 +450,9 @@ func localProxyURL(settings Settings) *url.URL {
 func (a *App) UpdateAll(ctx context.Context) map[string]string {
 	failures := map[string]string{}
 	for _, sub := range a.store.Snapshot().Subscriptions {
+		if sub.isManual() {
+			continue
+		}
 		if err := a.UpdateSubscription(ctx, sub.ID); err != nil {
 			failures[sub.Name] = err.Error()
 		}
@@ -458,7 +484,7 @@ func (a *App) RunScheduler(ctx context.Context) {
 }
 
 func updateDue(sub *Subscription, now time.Time) bool {
-	if sub.IntervalHours <= 0 {
+	if sub.isManual() || sub.IntervalHours <= 0 {
 		return false
 	}
 	interval := time.Duration(sub.IntervalHours) * time.Hour
@@ -488,12 +514,21 @@ func (a *App) Select(ctx context.Context, ref *NodeRef) error {
 		if excluded {
 			return errors.New("这个节点当前不可用")
 		}
+		// a.tags can lag behind the stored state when the last apply failed.
+		found := false
 		if sub := state.findSubscription(ref.SubID); sub != nil {
 			for _, node := range sub.Nodes {
-				if node.Tag == ref.Tag && node.Helper {
+				if node.Tag != ref.Tag {
+					continue
+				}
+				found = true
+				if node.Helper {
 					return errors.New("这是其他节点的前置节点，不能单独选择")
 				}
 			}
+		}
+		if !found {
+			return errors.New("找不到这个节点")
 		}
 		target = tag
 	}
@@ -552,16 +587,33 @@ func (a *App) RestartCore(ctx context.Context) error {
 	return a.core.Restart(ctx)
 }
 
+var errDelayTestStale = errors.New("节点列表在测速期间变了，本次测速结果已丢弃，请重新测速")
+
+// noteNodeOutbounds records the fingerprint of the node outbounds that were just applied;
+// callers hold a.mu.
+func (a *App) noteNodeOutbounds(fingerprint string) {
+	if fingerprint != a.nodePrint {
+		a.nodeGen++
+		a.nodePrint = fingerprint
+	}
+}
+
 func (a *App) TestDelays(ctx context.Context) error {
 	if !a.core.Running() {
 		return errors.New("先启动 sing-box 才能测速")
 	}
-	state := a.store.Snapshot()
-	a.mu.Lock()
+	// Tags, exclusions and node settings must come from the same applied state. An apply
+	// in flight holds applyMu, so waiting here means the core already runs what the
+	// stored nodes describe, and a request cannot be bound to the wrong server.
 	type job struct {
 		key nodeKey
 		tag string
+		raw json.RawMessage
 	}
+	a.applyMu.Lock()
+	state := a.store.Snapshot()
+	a.mu.Lock()
+	generation := a.nodeGen
 	var jobs []job
 	for _, sub := range state.Subscriptions {
 		for _, node := range sub.Nodes {
@@ -569,32 +621,32 @@ func (a *App) TestDelays(ctx context.Context) error {
 			if _, skip := a.excluded[key]; skip || node.Helper {
 				continue
 			}
-			jobs = append(jobs, job{key: key, tag: a.tags[key]})
+			jobs = append(jobs, job{key: key, tag: a.tags[key], raw: node.Raw})
 		}
 	}
 	a.mu.Unlock()
+	a.applyMu.Unlock()
 
 	queue := make(chan job)
 	var wait sync.WaitGroup
 	var firstErr error
-	var errMu sync.Mutex
+	var resultMu sync.Mutex
+	results := map[nodeKey]delayResult{}
 	for range min(delayTestWorkers, max(len(jobs), 1)) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
 			for item := range queue {
 				delay, err := a.core.Delay(ctx, item.tag, state.Settings.TestURL, delayTestTimeout)
+				resultMu.Lock()
 				if err != nil {
-					errMu.Lock()
 					if firstErr == nil {
 						firstErr = err
 					}
-					errMu.Unlock()
-					continue
+				} else {
+					results[item.key] = delayResult{Delay: delay, At: time.Now()}
 				}
-				a.mu.Lock()
-				a.delays[item.key] = delayResult{Delay: delay, At: time.Now()}
-				a.mu.Unlock()
+				resultMu.Unlock()
 			}
 		}()
 	}
@@ -603,6 +655,40 @@ func (a *App) TestDelays(ctx context.Context) error {
 	}
 	close(queue)
 	wait.Wait()
+
+	// A node may have been deleted, or deleted and re-added under the same tag with other
+	// settings, while the test ran; its delay would then be shown for the wrong server.
+	// Every node change runs under applyMu, so checking and storing under it leaves no
+	// gap for a replacement to slip in between.
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
+	current := map[nodeKey]json.RawMessage{}
+	for _, sub := range a.store.Snapshot().Subscriptions {
+		for _, node := range sub.Nodes {
+			current[nodeKey{SubID: sub.ID, Tag: node.Tag}] = node.Raw
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.nodeGen != generation {
+		// Tags may have moved to other nodes while the test ran, so none of these
+		// measurements can be attributed with certainty.
+		if firstErr != nil {
+			return firstErr
+		}
+		return errDelayTestStale
+	}
+	for _, item := range jobs {
+		result, ok := results[item.key]
+		if !ok || !bytes.Equal(current[item.key], item.raw) {
+			continue
+		}
+		// Two overlapping tests finish in any order; the older measurement must not win.
+		if existing, found := a.delays[item.key]; found && existing.At.After(result.At) {
+			continue
+		}
+		a.delays[item.key] = result
+	}
 	return firstErr
 }
 
@@ -671,6 +757,7 @@ type NodeView struct {
 type SubscriptionView struct {
 	ID            string     `json:"id"`
 	Name          string     `json:"name"`
+	Kind          string     `json:"kind,omitempty"`
 	URL           string     `json:"url"`
 	UserAgent     string     `json:"userAgent"`
 	IntervalHours int        `json:"intervalHours"`
@@ -739,7 +826,7 @@ func (a *App) View(ctx context.Context) StateView {
 
 	for _, sub := range state.Subscriptions {
 		subView := SubscriptionView{
-			ID: sub.ID, Name: sub.Name, URL: sub.URL, UserAgent: sub.UserAgent,
+			ID: sub.ID, Name: sub.Name, Kind: sub.Kind, URL: sub.URL, UserAgent: sub.UserAgent,
 			IntervalHours: sub.IntervalHours, UpdateVia: sub.UpdateVia, UpdatedVia: sub.UpdatedVia,
 			LastError: sub.LastError, Updating: updating[sub.ID], Nodes: []NodeView{},
 		}

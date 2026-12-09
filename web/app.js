@@ -132,6 +132,8 @@ const ui = {
   view: null,
   tab: readStored('sbpanel-tab', 'nodes'),
   showAdd: false,
+  showAddLinks: false,
+  linksFormSeq: 0,
   editing: null,
   logs: [],
   followLogs: true,
@@ -258,6 +260,7 @@ function renderTabs() {
         ui.tab = id;
         store('sbpanel-tab', id);
         ui.showAdd = false;
+        ui.showAddLinks = false;
         ui.editing = null;
         render();
         if (id === 'logs') refreshLogs();
@@ -301,8 +304,11 @@ function renderStatus(view) {
   if (view.subscriptions.length === 0) {
     return h('div', { class: 'card empty' },
       h('h2', { text: '还没有订阅' }),
-      h('p', { text: '把订阅地址加进来，sbpanel 会下载节点、生成 sing-box 配置并启动代理。' }),
-      h('button', { class: 'primary', text: '添加订阅', onclick: () => openAddSubscription() }),
+      h('p', { text: '把订阅地址加进来，sbpanel 会下载节点、生成 sing-box 配置并启动代理。只有单条节点链接（vless://、hy2:// 等）也可以直接粘贴添加。' }),
+      h('div', { class: 'row' },
+        h('button', { class: 'primary', text: '添加订阅', onclick: () => openAddSubscription() }),
+        h('button', { text: '添加节点链接', onclick: () => openAddLinks() }),
+      ),
     );
   }
 
@@ -429,9 +435,21 @@ function openAddSubscription() {
   ui.tab = 'subs';
   store('sbpanel-tab', 'subs');
   ui.showAdd = true;
+  ui.showAddLinks = false;
   ui.editing = null;
   render();
   const input = $('#sub-url');
+  if (input) input.focus();
+}
+
+function openAddLinks() {
+  ui.tab = 'subs';
+  store('sbpanel-tab', 'subs');
+  ui.showAdd = false;
+  ui.showAddLinks = true;
+  ui.editing = null;
+  render();
+  const input = $('#link-text');
   if (input) input.focus();
 }
 
@@ -443,8 +461,16 @@ function renderSubscriptions() {
       view && view.subscriptions.length > 1
         ? h('button', { text: '全部更新', onclick: (event) => act(event.currentTarget, () => api('POST', '/subscriptions/update-all'), '全部更新完成') })
         : null,
+      h('button', { text: '添加节点链接', onclick: () => {
+        ui.showAddLinks = true;
+        ui.showAdd = false;
+        ui.editing = null;
+        renderTabBody();
+        $('#link-text').focus();
+      } }),
       h('button', { class: 'primary', text: '添加订阅', onclick: () => {
         ui.showAdd = true;
+        ui.showAddLinks = false;
         ui.editing = null;
         renderTabBody();
         $('#sub-url').focus();
@@ -453,15 +479,17 @@ function renderSubscriptions() {
   );
   return h('div', {},
     ui.showAdd ? subscriptionForm(null) : null,
+    ui.showAddLinks ? linksForm() : null,
     h('div', { class: 'card' }, header, h('div', { id: 'sub-list' }, view ? renderSubList(view) : [])),
   );
 }
 
 function renderSubList(view) {
   if (view.subscriptions.length === 0) {
-    return [h('p', { class: 'muted', text: '还没有订阅。点右上角“添加订阅”。' })];
+    return [h('p', { class: 'muted', text: '还没有订阅。点右上角“添加订阅”，或者“添加节点链接”粘贴单条节点。' })];
   }
   return view.subscriptions.map((sub) => {
+    if (sub.kind === 'manual') return renderManualGroup(sub);
     if (ui.editing === sub.id) return subscriptionForm(sub);
     const selectable = sub.nodes.filter((node) => !node.helper).length;
     const interval = sub.intervalHours > 0 ? '每约 ' + sub.intervalHours + ' 小时自动更新' : '手动更新';
@@ -480,6 +508,7 @@ function renderSubList(view) {
           h('button', { class: 'small', text: '编辑', onclick: () => {
             ui.editing = sub.id;
             ui.showAdd = false;
+            ui.showAddLinks = false;
             renderTabBody();
           } }),
           h('button', { class: 'small danger', text: '删除', onclick: (event) => {
@@ -491,6 +520,68 @@ function renderSubList(view) {
       sub.lastError ? h('div', { class: 'sub-error', text: '上次更新失败：' + sub.lastError }) : null,
     );
   });
+}
+
+// Nodes pasted as share links: no URL to update or edit, so each node is listed on its own.
+function renderManualGroup(sub) {
+  const nodes = sub.nodes.filter((node) => !node.helper);
+  return h('div', { class: 'sub-item' },
+    h('div', { class: 'spread' },
+      h('div', { class: 'grow' },
+        h('h3', { text: sub.name }),
+        h('div', { class: 'muted small', text: nodes.length + ' 个节点 · 来自粘贴的分享链接，不会自动更新' }),
+      ),
+      h('div', { class: 'row' },
+        h('button', { class: 'small danger', text: '全部删除', onclick: (event) => {
+          if (!confirm('删除“' + sub.name + '”里的全部 ' + nodes.length + ' 个节点？')) return;
+          act(event.currentTarget, () => api('DELETE', '/subscriptions/' + sub.id), '已删除');
+        } }),
+      ),
+    ),
+    h('div', { class: 'node-list' }, nodes.map((node) =>
+      h('div', { class: 'spread' },
+        h('div', { class: 'grow' },
+          h('div', { class: 'node-name', text: node.tag }),
+          h('div', { class: 'node-meta', text: node.type.toUpperCase() + (node.server ? ' · ' + node.server + (node.port ? ':' + node.port : '') : '') }),
+        ),
+        h('button', { class: 'small danger', text: '删除', onclick: (event) => {
+          if (!confirm('删除节点“' + node.tag + '”？')) return;
+          act(event.currentTarget, () => api('POST', '/nodes/delete', { subId: sub.id, tag: node.tag }), '已删除');
+        } }),
+      ))),
+  );
+}
+
+function linksForm() {
+  // A request that finishes after the form was cancelled and reopened must not close the new one.
+  const formId = ++ui.linksFormSeq;
+  const text = h('textarea', { id: 'link-text', rows: 5, required: true,
+    placeholder: 'vless://…\nhy2://…\n每行一条，可以一次粘贴多条' });
+  const submit = h('button', { class: 'primary', type: 'submit', text: '添加节点' });
+  const close = () => {
+    ui.showAddLinks = false;
+    renderTabBody();
+  };
+  const form = h('form', { class: 'stack', onsubmit: async (event) => {
+    event.preventDefault();
+    let result = null;
+    const ok = await act(submit, async () => {
+      result = await api('POST', '/nodes/import', { links: text.value });
+    }, null);
+    if (!ok) return;
+    toast('已添加 ' + result.added + ' 个节点' + (result.skipped ? '，' + result.skipped + ' 个已存在' : ''));
+    if (result.failed && result.failed.length) {
+      toast('有 ' + result.failed.length + ' 条没能添加：\n' + result.failed.join('\n'), true);
+    }
+    if (ui.showAddLinks && ui.linksFormSeq === formId) close();
+  } },
+  h('label', { class: 'field' }, '节点链接', text,
+    h('span', { class: 'hint', text: '支持 vless://、vmess://、trojan://、ss://、hy2://（hysteria2://）、tuic://，比如从 v2rayN 里复制出来的节点' })),
+  h('div', { class: 'form-actions' },
+    h('button', { type: 'button', text: '取消', onclick: close }),
+    submit,
+  ));
+  return h('div', { class: 'card' }, h('h2', { class: 'card-title', text: '添加节点链接' }), form);
 }
 
 function subscriptionForm(sub) {

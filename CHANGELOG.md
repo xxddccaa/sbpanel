@@ -2,6 +2,12 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v0.4.0] - 2026-12-09
+
+### 新功能
+- 订阅页新增“添加节点链接”：粘贴别人发来的单条节点链接（v2rayN 复制出来的 `vless://`、`vmess://`、`trojan://`、`ss://`、`hy2://`、`tuic://`），每行一条，可一次添加多条。节点放进“手动添加”组，可以像订阅里的节点一样选择和测速，也可以逐个删除
+- 链接里 sing-box 实现不了的参数（hy2 的 `pinSHA256`、VLESS 的 `xhttp`、证书指纹 `pcs`/`vcn` 等）会明确提示，不会悄悄丢掉；错误信息不会回显链接内容。hy2 的跳端口（`mport` 或地址里的端口范围）会转成 sing-box 的 `server_ports`
+
 ## [v0.3.2] - 2026-11-27
 
 ### 新功能

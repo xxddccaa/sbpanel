@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +53,9 @@ type builtConfig struct {
 	Entries     []*nodeKey // index-aligned with the outbounds array; nil for built-ins
 	Tags        map[nodeKey]string
 	SelectedTag string
+	// NodeFingerprint identifies the node outbounds (tags and settings) and nothing
+	// else, so it stays put when only the selector's default changes.
+	NodeFingerprint string
 }
 
 // assignTags gives every node a config-wide unique tag. It only depends on the
@@ -151,6 +156,11 @@ func generateConfig(input buildInput) (*builtConfig, error) {
 	if len(selectable) == 0 {
 		return nil, errNoNodes
 	}
+	nodeData, err := json.Marshal(outbounds)
+	if err != nil {
+		return nil, err
+	}
+	nodeSum := sha256.Sum256(nodeData)
 
 	selectedTag := tagAuto
 	if input.Selected != nil {
@@ -229,7 +239,8 @@ func generateConfig(input buildInput) (*builtConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &builtConfig{JSON: data, Entries: entries, Tags: tags, SelectedTag: selectedTag}, nil
+	return &builtConfig{JSON: data, Entries: entries, Tags: tags, SelectedTag: selectedTag,
+		NodeFingerprint: hex.EncodeToString(nodeSum[:])}, nil
 }
 
 // routeRules sends private addresses direct, and with BypassChina also mainland China
@@ -415,11 +426,63 @@ func buildChecked(ctx context.Context, checker Checker, input buildInput) (*buil
 		}
 		index, ok := outboundIndexFromError(checkErr.Error())
 		if !ok || index >= len(built.Entries) || built.Entries[index] == nil {
-			return nil, excludeDependents(input.Subs, excluded), fmt.Errorf("sing-box 配置检查失败: %w", checkErr)
+			return nil, excludeDependents(input.Subs, excluded), unattributedCheckError(input.Subs, checkErr)
 		}
-		excluded[*built.Entries[index]] = friendlyCheckError(checkErr.Error())
+		reason := friendlyCheckError(checkErr.Error())
+		if sub := findSubscriptionIn(input.Subs, built.Entries[index].SubID); sub != nil && sub.isManual() {
+			reason = manualRejectionReason(reason, sub.findNode(built.Entries[index].Tag))
+		}
+		excluded[*built.Entries[index]] = reason
 	}
 	return nil, excluded, errors.New("配置检查次数过多")
+}
+
+// unattributedCheckError reports a kernel failure that names no outbound. With pasted
+// nodes in the config the kernel text may quote one of them, and it would reach the API
+// through the error response and configError, so only a fixed sentence is shown. The
+// missing-kernel message is ours and stays readable.
+func unattributedCheckError(subs []*Subscription, checkErr error) error {
+	if errors.Is(checkErr, errNoSingBox) {
+		return checkErr
+	}
+	for _, sub := range subs {
+		if sub.isManual() && len(sub.Nodes) > 0 {
+			return errors.New("sing-box 配置检查失败，请核对设置和手动添加的节点链接")
+		}
+	}
+	return fmt.Errorf("sing-box 配置检查失败: %w", checkErr)
+}
+
+func findSubscriptionIn(subs []*Subscription, id string) *Subscription {
+	for _, sub := range subs {
+		if sub.ID == id {
+			return sub
+		}
+	}
+	return nil
+}
+
+func (s *Subscription) findNode(tag string) *Node {
+	for i := range s.Nodes {
+		if s.Nodes[i].Tag == tag {
+			return &s.Nodes[i]
+		}
+	}
+	return nil
+}
+
+// manualRejection is shown for a pasted node that sing-box refuses. sing-box quotes the
+// offending value in its message, possibly cut at a line break or one character long, and
+// the user may have put a password or private host into the wrong slot of the link. No
+// filtering of that text can be shown to be complete, so none of it is displayed.
+const manualRejection = "sing-box 拒绝了这个节点：链接里有参数无效或当前内核不支持（比如加密方式、flow、指纹、公钥、UUID），请核对原链接"
+
+// manualRejectionReason keeps only what the node's own, parser-chosen type can say.
+func manualRejectionReason(friendly string, node *Node) string {
+	if node != nil && friendly == "当前 sing-box 版本不支持 "+node.Type+" 协议" {
+		return friendly
+	}
+	return manualRejection
 }
 
 func configChanged(path string, data []byte) bool {

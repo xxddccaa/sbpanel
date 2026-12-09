@@ -9,6 +9,7 @@
 |------|------|------|
 | 健康与状态 | `GET /api/health`、`GET /api/state` | 探活与版本（CLI/升级用）、聚合面板全量视图 |
 | 订阅管理 | `POST /api/subscriptions`、`PUT/DELETE /api/subscriptions/{id}`、`POST /api/subscriptions/{id}/update`、`POST /api/subscriptions/update-all` | 增删改与单条/全量拉取更新 |
+| 手动节点 | `POST /api/nodes/import`（`{links}`，多行）、`POST /api/nodes/delete`（`{subId, tag}`，仅 `manual` 组） | 粘贴分享链接添加节点、逐个删除 |
 | 节点与核心 | `POST /api/select`、`POST /api/core/{start\|stop\|restart}`、`POST /api/delay-test` | 切换节点/自动选择、控制 sing-box、全量测速 |
 | 设置与规则 | `PUT /api/settings`、`POST /api/rulesets/update`、`GET /api/config`、`GET /api/logs` | 代理/DNS/分流设置、规则集更新、只读配置查看、日志拉取 |
 | 内核管理 | `GET /api/kernel`、`POST /api/kernel/{check\|install\|rollback\|use-system}` | sing-box 版本查询、异步安装、回退、切回系统版 |

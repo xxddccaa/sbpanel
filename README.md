@@ -52,7 +52,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xxddccaa/sbpanel/main/instal
 ## 使用
 
 1. 浏览器打开安装时打印的面板地址。
-2. **订阅** → **添加订阅**，粘贴订阅地址。
+2. **订阅** → **添加订阅**，粘贴订阅地址。只有别人发来的单条节点链接（`vless://`、`hy2://` 这类，v2rayN 里右键复制的那种）时，点 **添加节点链接** 粘贴，一次可以贴多行。
 3. 点 **启动代理**。
 4. **节点** 页：点一下切换节点，或者选“自动选择”，也可以全部测速。
 5. 让服务器上的程序走代理。状态卡片上的“复制终端命令”会生成这一行：
@@ -175,7 +175,8 @@ sbpanel v0.2.0
 
 - **只支持 sing-box JSON 格式的订阅**，base64 编码过的也可以。
   - [fscarmen/sing-box](https://github.com/fscarmen/sing-box) 脚本的订阅：用 `http://服务器:端口/UUID/sing-box` 这个地址。
-  - Clash YAML 和 `vless://` 这类分享链接格式的订阅会提示“暂不支持”，在[计划](ROADMAP.md)里。
+  - Clash YAML，以及一整份由分享链接组成的订阅（base64 链接列表）会提示“暂不支持”，在[计划](ROADMAP.md)里。
+- **单条分享链接**可以直接粘贴添加：支持 `vless://`（含 REALITY）、`vmess://`、`trojan://`、`ss://`、`hy2://` / `hysteria2://`、`tuic://`。sing-box 实现不了的参数（如 hy2 的 `pinSHA256`、VLESS 的 `xhttp`、证书指纹 `pcs`、`ech`、`v2ray-plugin` 插件）会直接报错，不会悄悄丢掉。hy2 的跳端口（`mport`）支持。这类节点放在“手动添加”组里，没有订阅地址，不会自动更新，逐个删除。
 - 只提供本地代理（HTTP + SOCKS5），没有 TUN 透明代理。
 - 分流只有两种：“内网直连，其余走代理”，或者再加上“绕过大陆”。还不能自定义规则。
 - 当前 sing-box 不支持的节点（比如官方版本没有的 snell）会单独标成“不可用”，不影响其他节点。
@@ -215,6 +216,8 @@ make dist        # 交叉编译所有架构，输出到 dist/
 | `app.go` | 业务逻辑：订阅、选节点、测速、设置，以及失败回滚 |
 | `config.go` | 生成 sing-box 配置，用 `sing-box check` 校验并剔除不支持的节点 |
 | `subscription.go` | 下载订阅、识别格式、提取节点 |
+| `sharelink.go` | 把单条分享链接转成 sing-box 节点 |
+| `manual_nodes.go` | 粘贴的分享链接：导入、去重、逐个删除 |
 | `rules.go` | “绕过大陆”的规则文件 |
 | `kernel.go` | sing-box 内核：查版本、下载校验、切换、回退 |
 | `core.go` | sing-box 子进程管理、日志缓冲、clash API |

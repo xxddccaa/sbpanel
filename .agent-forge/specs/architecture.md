@@ -29,6 +29,7 @@
 |   - App Orchestrator (app.go, serialized by applyMu)              |
 |       Store (store.go) | Config (config.go) | Rules (rules.go)    |
 |       Sub (subscription.go) | Transfer (transfer.go)              |
+|       ShareLink (sharelink.go) | Manual (manual_nodes.go)         |
 |       Kernel (kernel.go) | PanelUpdater (panel.go)                |
 |   - Core Supervisor (core.go)                                     |
 |       manages child `sing-box run`, ring log buffer, Clash API    |
@@ -51,7 +52,9 @@
 | `app.go` | 核心业务编排（订阅 CRUD、选节点、测速、设置、事务 `mutate`、定时调度、`View` 聚合） | 已达 ~800 行；新增独立能力（如连接监控、规则编辑）应拆新文件 |
 | `store.go` | 内存状态快照与 `state.json` 原子落盘、历史字段迁移 | 唯一负责状态持久化与 `writeFileAtomic` |
 | `config.go` | `sing-box` 配置生成、唯一 tag 分配、依赖剔除、`sing-box check` 逐节点校验 | 与协议解析解耦，只消费 `State` 与 `Node.Raw` |
-| `subscription.go` | 订阅拉取、Base64/sing-box JSON 识别解析与节点提取 | 未来新增分享链接 / Clash YAML 解析应拆独立解析器文件 |
+| `subscription.go` | 订阅拉取、Base64/sing-box JSON 识别解析与节点提取 | 未来新增 Clash YAML 解析应拆独立解析器文件 |
+| `sharelink.go` | 单条分享链接（vless/vmess/trojan/ss/hy2/tuic）转 sing-box outbound | 纯函数、无 I/O；错误信息禁止回显链接内容 |
+| `manual_nodes.go` | “手动添加”组：`ImportLinks`、去重、`DeleteNode` | 复用 `App.mutate`，不改 `config.go` |
 | `rules.go` | 绕过大陆 `.srs` 规则集下载、魔数校验、`sing-box check` 验证与原子替换 | 仅处理规则集生命周期 |
 | `core.go` | `sing-box` 子进程托管、崩溃指数退避重启、500 行环形日志、Clash API 客户端 | 所有与 `sing-box` 运行时通信统一收口于此 |
 | `kernel.go` | `sing-box` 内核版本检测、GitHub 下载与 SHA-256 校验、预检切换与回退 | 负责 `<data>/kernel/` 管理 |
