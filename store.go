@@ -60,20 +60,31 @@ const (
 // single group that holds nodes the user pasted as share links (it has no URL).
 const subKindManual = "manual"
 
+// SubscriptionUserInfo holds traffic (bytes) and expiry (Unix seconds) metadata
+// parsed from the HTTP Subscription-Userinfo response header.
+type SubscriptionUserInfo struct {
+	Upload   int64 `json:"upload,omitempty"`
+	Download int64 `json:"download,omitempty"`
+	Total    int64 `json:"total,omitempty"`
+	Expire   int64 `json:"expire,omitempty"`
+}
+
 type Subscription struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`
-	Kind          string    `json:"kind,omitempty"`
-	URL           string    `json:"url"`
-	UserAgent     string    `json:"userAgent,omitempty"`
-	IntervalHours int       `json:"intervalHours"` // 0 = manual updates only
-	UpdateVia     string    `json:"updateVia"`
-	ViaProxy      bool      `json:"viaProxy,omitempty"` // legacy, migrated to UpdateVia
-	UpdatedVia    string    `json:"updatedVia,omitempty"`
-	UpdatedAt     time.Time `json:"updatedAt"`
-	AttemptedAt   time.Time `json:"attemptedAt"`
-	LastError     string    `json:"lastError,omitempty"`
-	Nodes         []Node    `json:"nodes"`
+	ID              string                `json:"id"`
+	Name            string                `json:"name"`
+	Kind            string                `json:"kind,omitempty"`
+	URL             string                `json:"url"`
+	UserAgent       string                `json:"userAgent,omitempty"`
+	IntervalHours   int                   `json:"intervalHours"` // 0 = manual updates only
+	UpdateVia       string                `json:"updateVia"`
+	ViaProxy        bool                  `json:"viaProxy,omitempty"` // legacy, migrated to UpdateVia
+	UpdatedVia      string                `json:"updatedVia,omitempty"`
+	UpdatedAt       time.Time             `json:"updatedAt"`
+	AttemptedAt     time.Time             `json:"attemptedAt"`
+	LastError       string                `json:"lastError,omitempty"`
+	UserInfo        *SubscriptionUserInfo `json:"userInfo,omitempty"`
+	ExcludeKeywords []string              `json:"excludeKeywords,omitempty"`
+	Nodes           []Node                `json:"nodes"`
 }
 
 // NodeRef identifies a node independently of the tag it gets in the generated config.
@@ -86,6 +97,7 @@ type State struct {
 	Settings      Settings        `json:"settings"`
 	Subscriptions []*Subscription `json:"subscriptions"`
 	Selected      *NodeRef        `json:"selected,omitempty"`
+	Favorites     []NodeRef       `json:"favorites,omitempty"`
 	CoreEnabled   bool            `json:"coreEnabled"`
 	ClashPort     int             `json:"clashPort"`
 	ClashSecret   string          `json:"clashSecret"`
@@ -111,6 +123,40 @@ func (s *State) findSubscription(id string) *Subscription {
 		}
 	}
 	return nil
+}
+
+func (s *State) hasSelectableNode(ref NodeRef) bool {
+	sub := s.findSubscription(ref.SubID)
+	if sub == nil {
+		return false
+	}
+	for _, node := range sub.Nodes {
+		if node.Tag == ref.Tag && !node.Helper {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *State) pruneFavorites() {
+	if len(s.Favorites) == 0 {
+		return
+	}
+	seen := make(map[nodeKey]bool, len(s.Favorites))
+	kept := make([]NodeRef, 0, len(s.Favorites))
+	for _, ref := range s.Favorites {
+		key := ref.key()
+		if seen[key] || !s.hasSelectableNode(ref) {
+			continue
+		}
+		seen[key] = true
+		kept = append(kept, ref)
+	}
+	if len(kept) == 0 {
+		s.Favorites = nil
+		return
+	}
+	s.Favorites = kept
 }
 
 // Store keeps the whole state in memory and persists it as one JSON file.
@@ -178,15 +224,46 @@ func (s *Store) Update(fn func(*State) error) error {
 }
 
 func cloneState(state *State) *State {
-	data, err := json.Marshal(state)
-	if err != nil {
-		panic(err)
+	if state == nil {
+		return nil
 	}
-	clone := &State{}
-	if err := json.Unmarshal(data, clone); err != nil {
-		panic(err)
+	clone := *state
+	if state.Selected != nil {
+		selected := *state.Selected
+		clone.Selected = &selected
 	}
-	return clone
+	if state.Favorites != nil {
+		clone.Favorites = append([]NodeRef(nil), state.Favorites...)
+	}
+	if state.Subscriptions != nil {
+		clone.Subscriptions = make([]*Subscription, len(state.Subscriptions))
+		for i, sub := range state.Subscriptions {
+			if sub == nil {
+				continue
+			}
+			subCopy := *sub
+			if sub.UserInfo != nil {
+				info := *sub.UserInfo
+				subCopy.UserInfo = &info
+			}
+			if sub.ExcludeKeywords != nil {
+				subCopy.ExcludeKeywords = append([]string(nil), sub.ExcludeKeywords...)
+			}
+			if sub.Nodes != nil {
+				subCopy.Nodes = make([]Node, len(sub.Nodes))
+				for j, node := range sub.Nodes {
+					if node.Raw != nil {
+						raw := make(json.RawMessage, len(node.Raw))
+						copy(raw, node.Raw)
+						node.Raw = raw
+					}
+					subCopy.Nodes[j] = node
+				}
+			}
+			clone.Subscriptions[i] = &subCopy
+		}
+	}
+	return &clone
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

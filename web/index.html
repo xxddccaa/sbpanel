@@ -10,7 +10,9 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <div id="app"></div>
-  <div id="toasts" aria-live="polite"></div>
+  <a class="skip-link" href="#app">跳到主要内容</a>
+  <main id="app" tabindex="-1"></main>
+  <noscript><div class="notice">请启用 JavaScript 以使用 sbpanel 面板。</div></noscript>
+  <div id="toasts" role="region" aria-label="通知" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

@@ -25,6 +25,13 @@ const (
 	cliAPITimeout      = 30 * time.Second
 )
 
+// Replaced in tests so CLI GitHub lookups and asset selection run offline on any host.
+var (
+	githubAPIBaseURL = "https://api.github.com"
+	panelGOOS        = runtime.GOOS
+	panelGOARCH      = runtime.GOARCH
+)
+
 const unitTemplate = `[Unit]
 Description=sbpanel - web panel for sing-box subscriptions
 Documentation=` + projectURL + `
@@ -391,9 +398,9 @@ func cliGet(ctx context.Context, raw string, header http.Header, timeout time.Du
 }
 
 func cliGitHubRelease(ctx context.Context, repo, tag string) (*githubRelease, error) {
-	endpoint := "https://api.github.com/repos/" + repo + "/releases/latest"
+	endpoint := githubAPIBaseURL + "/repos/" + repo + "/releases/latest"
 	if tag != "" {
-		endpoint = "https://api.github.com/repos/" + repo + "/releases/tags/" + tag
+		endpoint = githubAPIBaseURL + "/repos/" + repo + "/releases/tags/" + tag
 	}
 	release := &githubRelease{}
 	err := cliGet(ctx, endpoint, githubHeader(), cliAPITimeout, func(response *http.Response) error {
@@ -504,9 +511,9 @@ func installSingBox(l layout) error {
 // ---- update ----
 
 func sbpanelAssetName() (string, error) {
-	arch, ok := releaseArch[runtime.GOARCH]
-	if !ok || runtime.GOOS != "linux" {
-		return "", fmt.Errorf("暂不支持 %s/%s", runtime.GOOS, runtime.GOARCH)
+	arch, ok := releaseArch[panelGOARCH]
+	if !ok || panelGOOS != "linux" {
+		return "", fmt.Errorf("暂不支持 %s/%s", panelGOOS, panelGOARCH)
 	}
 	return "sbpanel-linux-" + arch + ".tar.gz", nil
 }
@@ -522,14 +529,25 @@ func runUpdate(args []string) error {
 	fetch := func(ctx context.Context, rawURL string, header http.Header, timeout time.Duration, consume func(*http.Response) error) (string, error) {
 		return "", cliGet(ctx, rawURL, header, timeout, consume)
 	}
-	target := *tag
+	return executeUpdate(ctx, currentLayout(), *tag, *force, fetch, sbpanelReleaseAsset, execTempDir)
+}
+
+func executeUpdate(
+	ctx context.Context,
+	l layout,
+	target string,
+	force bool,
+	fetch fetchFunc,
+	getAsset func(context.Context, fetchFunc, string) (*githubAsset, error),
+	mkExecDir func(layout) (string, error),
+) error {
 	if target == "" {
 		printStep("检查新版本…")
 		latest, _, err := latestSbpanelTag(ctx, fetch)
 		if err != nil {
 			return fmt.Errorf("%w（访问不了 GitHub 的话，可以设置 HTTPS_PROXY 或 GH_PROXY 再试）", err)
 		}
-		if !*force && compareSemver(latest, version) <= 0 {
+		if !force && compareSemver(latest, version) <= 0 {
 			printOK("已经是最新版本 %s", version)
 			return nil
 		}
@@ -537,11 +555,11 @@ func runUpdate(args []string) error {
 	} else if !releaseTagPattern.MatchString(target) {
 		return fmt.Errorf("版本号格式不对: %s（例如 v0.3.0）", target)
 	}
-	asset, err := sbpanelReleaseAsset(ctx, fetch, target)
+	asset, err := getAsset(ctx, fetch, target)
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "sbpanel-update-")
+	dir, err := mkExecDir(l)
 	if err != nil {
 		return err
 	}
@@ -566,6 +584,92 @@ func runUpdate(args []string) error {
 	return command.Run()
 }
 
+type tempCandidate struct {
+	dir    string
+	create bool
+}
+
+func execTempCandidates(l layout) []tempCandidate {
+	var candidates []tempCandidate
+	seen := map[string]bool{}
+	add := func(dir string, create bool) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		candidates = append(candidates, tempCandidate{dir: clean, create: create})
+	}
+	if l.Binary != "" {
+		add(filepath.Dir(l.Binary), true)
+	}
+	if env := os.Getenv("TMPDIR"); env != "" {
+		add(env, true)
+	}
+	add(os.TempDir(), false)
+	add("/tmp", false)
+	add("/var/tmp", false)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".cache"), true)
+	}
+	if l.DataDir != "" {
+		add(l.DataDir, true)
+	}
+	add("/dev/shm", false)
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		add(cwd, false)
+	}
+	return candidates
+}
+
+// execTempDir returns a temporary directory on a filesystem that allows executing
+// binaries. /tmp is often mounted noexec on hardened hosts and containers, so
+// candidates are verified by running a small probe script.
+func execTempDir(l layout) (string, error) {
+	return execTempDirIn(execTempCandidates(l), probeExecDir)
+}
+
+func execTempDirIn(candidates []tempCandidate, probe func(string) error) (string, error) {
+	for _, c := range candidates {
+		if c.create {
+			if err := os.MkdirAll(c.dir, 0o755); err != nil {
+				continue
+			}
+		}
+		dir, err := os.MkdirTemp(c.dir, ".sbpanel-update-*")
+		if err != nil {
+			continue
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		if err := probe(dir); err != nil {
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		return dir, nil
+	}
+	return "", errors.New("找不到可以运行程序的临时目录（/tmp 等可能禁止执行），可以设置 TMPDIR 指向允许执行的目录再试")
+}
+
+func probeExecDir(dir string) error {
+	probe := filepath.Join(dir, "probe")
+	if abs, err := filepath.Abs(probe); err == nil {
+		probe = abs
+	}
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		return err
+	}
+	defer os.Remove(probe)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, probe).Run()
+}
+
 func parseSHA256Sums(text string) map[string]string {
 	sums := map[string]string{}
 	for _, line := range strings.Split(text, "\n") {
@@ -579,8 +683,8 @@ func parseSHA256Sums(text string) map[string]string {
 
 var semverPattern = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?`)
 
-// compareSemver orders versions like v1.2.3 and v1.2.3-rc.1; unparseable ones
-// (such as "dev") sort first so any release counts as newer.
+// compareSemver orders versions like v1.2.3 and v1.2.3-rc.1 per SemVer 2.0.0;
+// unparseable ones (such as "dev") sort first so any release counts as newer.
 func compareSemver(a, b string) int {
 	left, right := semverPattern.FindStringSubmatch(a), semverPattern.FindStringSubmatch(b)
 	switch {
@@ -592,13 +696,8 @@ func compareSemver(a, b string) int {
 		return 1
 	}
 	for i := 1; i <= 3; i++ {
-		x, _ := strconv.Atoi(left[i])
-		y, _ := strconv.Atoi(right[i])
-		if x != y {
-			if x < y {
-				return -1
-			}
-			return 1
+		if cmp := compareNumeric(left[i], right[i]); cmp != 0 {
+			return cmp
 		}
 	}
 	switch {
@@ -609,7 +708,63 @@ func compareSemver(a, b string) int {
 	case right[4] == "":
 		return -1
 	}
-	return strings.Compare(left[4], right[4])
+	return comparePrerelease(left[4], right[4])
+}
+
+func comparePrerelease(a, b string) int {
+	aParts, bParts := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(aParts) && i < len(bParts); i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		aNum, bNum := isASCIIAllDigits(aParts[i]), isASCIIAllDigits(bParts[i])
+		switch {
+		case aNum && bNum:
+			if cmp := compareNumeric(aParts[i], bParts[i]); cmp != 0 {
+				return cmp
+			}
+		case aNum:
+			return -1
+		case bNum:
+			return 1
+		default:
+			return strings.Compare(aParts[i], bParts[i])
+		}
+	}
+	switch {
+	case len(aParts) < len(bParts):
+		return -1
+	case len(aParts) > len(bParts):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// compareNumeric compares non-empty ASCII digit strings by integer value so
+// long numeric identifiers cannot overflow int64.
+func compareNumeric(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 // ---- uninstall ----

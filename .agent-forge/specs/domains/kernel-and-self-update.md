@@ -6,9 +6,12 @@
 - **优先级**：`<data>/kernel/sing-box`（面板托管）优先于系统 `sing-box`（与 `sbpanel` 同目录或 `PATH`），无需写 `/usr/local/bin`。
 - **版本缓存**：按文件 `ModTime` + `Size` 缓存 `<binary> version` 输出，避免高频重复 fork。
 - **架构与产物**：仅支持 Linux `amd64/arm64/armv7/386`，下载官方 `sing-box-<ver>-linux-<arch>-musl.tar.gz` 静态包。
-- **检查与安装流程**：
+- **检查与缓存机制**：
   - 按需手动触发（`POST /api/kernel/check`），请求 `SagerNet/sing-box` GitHub Releases API（`per_page=15`）提取最新稳定版与（发布时间晚于稳定版的）预发布版。
-  - 安装为异步任务（`KernelJob` 汇报阶段与字节进度）：要求 Release Asset 必须提供 `sha256:` digest -> 流式下载并边算边校验 SHA-256 -> 解压验证 `sing-box version` 与目标一致 -> `switchKernel` 事务切换。
+  - 支持可选 `GITHUB_TOKEN` / `GH_TOKEN` 鉴权头，使用 `fetchGitHubJSONWithETag` 携带 `If-None-Match` 条件请求；HTTP 304 复用已缓存版本列表，非 304 响应按平台资产名写入 `cachedAssets` 供后续安装复用，减少匿名 API 请求消耗。
+- **生命周期绑定与安装流程**：
+  - `main.go` 调用 `kernel.SetContext(ctx)` 将后台异步安装任务绑定到面板退出上下文，停机时经 `kernel.Shutdown(shutdownCtx)` 等待安装协程退出。
+  - 安装任务通过 `KernelJob` 汇报阶段与字节进度：要求 Release Asset 必须提供 `sha256:` digest -> 流式下载并边算边校验 SHA-256 -> 解压验证 `sing-box version` 与目标一致 -> `switchKernel` 事务切换。
 - **事务切换与回退（`switchKernel`）**：
   1. 若存在可用节点，先用新二进制执行 `buildChecked` 预检，不通过则拒绝切换。
   2. 停止 `Core` -> 原子重命名旧版为 `sing-box.previous`、新版为 `sing-box` -> `apply` 启动。

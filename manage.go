@@ -23,8 +23,12 @@ import (
 
 const (
 	defaultPanelListen = "0.0.0.0:8091"
-	connectivityURL    = "https://cp.cloudflare.com/"
-	panelStartTimeout  = 20 * time.Second
+)
+
+// Replaced in tests so connectivity checks and startup wait loops run offline and fast.
+var (
+	connectivityURL   = "https://cp.cloudflare.com/"
+	panelStartTimeout = 20 * time.Second
 )
 
 // ---- terminal output ----
@@ -145,6 +149,9 @@ const envFileHeader = `# sbpanel 服务设置。修改后运行 sbpanel restart 
 #   0.0.0.0:8091    局域网和公网都能访问（面板没有密码，公网服务器上不要这样用）
 #   127.0.0.1:8091  只有本机能访问，远程用 SSH 隧道：ssh -L 8091:127.0.0.1:8091 用户@服务器
 #
+# 限制允许访问面板的来源 IP 或网段，逗号分隔（留空表示不限制）：
+#   SBPANEL_ALLOWED_CIDRS=127.0.0.1/32,192.168.1.0/24,::1/128
+#
 # 用域名访问面板（比如在前面加了 nginx、Caddy 反向代理）时，把域名加到这里，逗号分隔：
 #   SBPANEL_ALLOWED_HOSTS=panel.example.com
 `
@@ -153,6 +160,10 @@ const envFileHeader = `# sbpanel 服务设置。修改后运行 sbpanel restart 
 func writeListenToEnvFile(path, address string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
+	}
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
 	}
 	line := "SBPANEL_LISTEN=" + address
 	data, err := os.ReadFile(path)
@@ -165,7 +176,7 @@ func writeListenToEnvFile(path, address string) error {
 	default:
 		content = strings.TrimRight(string(data), "\n") + "\n" + line + "\n"
 	}
-	return writeFileAtomic(path, []byte(content), 0o644)
+	return writeFileAtomic(path, []byte(content), perm)
 }
 
 // panelURLs lists the addresses a browser can use to reach the panel.
@@ -223,24 +234,71 @@ func hostIPv4Addresses() []string {
 	return addresses
 }
 
-// waitForPanel waits until the panel answers HTTP on its configured address.
-func waitForPanel(listen string, timeout time.Duration) bool {
+const panelProbeTimeout = 2 * time.Second
+
+// loopbackForListen normalizes unspecified bind addresses to a connectable loopback IP.
+// IPv6 unspecified maps to ::1 so probes still work when net.ipv6.bindv6only=1.
+func loopbackForListen(host string) string {
+	host = strings.TrimSpace(host)
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "127.0.0.1"
+	}
+	if ip.IsUnspecified() {
+		if ip.To4() == nil {
+			return "::1"
+		}
+		return "127.0.0.1"
+	}
+	return host
+}
+
+func panelHealthURL(listen string) (string, bool) {
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
+		return "", false
+	}
+	return "http://" + net.JoinHostPort(loopbackForListen(host), port) + "/api/health", true
+}
+
+func newPanelProbeClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.IdleConnTimeout = 5 * time.Second
+	return &http.Client{Timeout: timeout, Transport: transport}
+}
+
+func probePanelHealth(client *http.Client, healthURL string) (string, bool) {
+	response, err := client.Get(healthURL)
+	if err != nil {
+		return "", false
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return "", false
+	}
+	var health struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&health); err != nil {
+		return "", true
+	}
+	return health.Version, true
+}
+
+// waitForPanel waits until the panel answers HTTP on its configured address.
+func waitForPanel(listen string, timeout time.Duration) bool {
+	healthURL, ok := panelHealthURL(listen)
+	if !ok {
 		return false
 	}
-	if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
-		host = "127.0.0.1"
-	}
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	client := newPanelProbeClient(panelProbeTimeout)
+	defer client.CloseIdleConnections()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		response, err := client.Get("http://" + net.JoinHostPort(host, port) + "/api/health")
-		if err == nil {
-			response.Body.Close()
-			if response.StatusCode == http.StatusOK {
-				return true
-			}
+		if _, ok := probePanelHealth(client, healthURL); ok {
+			return true
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -250,31 +308,29 @@ func waitForPanel(listen string, timeout time.Duration) bool {
 // runningPanelVersion asks the running panel for its version, which differs from
 // this program's after an upgrade from the web panel.
 func runningPanelVersion(listen string) string {
-	host, port, err := net.SplitHostPort(listen)
-	if err != nil {
+	healthURL, ok := panelHealthURL(listen)
+	if !ok {
 		return ""
 	}
-	if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
-		host = "127.0.0.1"
-	}
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	response, err := client.Get("http://" + net.JoinHostPort(host, port) + "/api/health")
-	if err != nil {
-		return ""
-	}
-	defer response.Body.Close()
-	var health struct {
-		Version string `json:"version"`
-	}
-	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&health) != nil {
-		return ""
-	}
-	return health.Version
+	client := newPanelProbeClient(panelProbeTimeout)
+	defer client.CloseIdleConnections()
+	version, _ := probePanelHealth(client, healthURL)
+	return version
+}
+
+func probeCoreVersion(core *Core) error {
+	ctx, cancel := context.WithTimeout(context.Background(), panelProbeTimeout)
+	defer cancel()
+	return core.clashRequest(ctx, http.MethodGet, "/version", nil, nil)
 }
 
 // waitForCore waits for the proxy after the panel came up, when the proxy is meant to
 // run. It reports whether the proxy should run and whether it is up.
 func waitForCore(l layout, timeout time.Duration) (wanted, up bool) {
+	return waitForCoreStayUp(l, timeout, coreStayUpTime)
+}
+
+func waitForCoreStayUp(l layout, timeout, stayUp time.Duration) (wanted, up bool) {
 	deadline := time.Now().Add(timeout)
 	for {
 		state, err := readServiceState(l)
@@ -282,12 +338,11 @@ func waitForCore(l layout, timeout time.Duration) (wanted, up bool) {
 			return false, false
 		}
 		core := &Core{clashAddr: clashAddress(state.ClashPort), secret: state.ClashSecret}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err = core.clashRequest(ctx, http.MethodGet, "/version", nil, nil)
-		cancel()
-		if err == nil {
-			time.Sleep(coreStayUpTime) // same rule as the panel: it must stay up a moment
-			return true, true
+		if err := probeCoreVersion(core); err == nil {
+			// Wait a short window and probe again so a process that crashes right after
+			// opening its API is not reported as running.
+			time.Sleep(stayUp)
+			return true, probeCoreVersion(core) == nil
 		}
 		if time.Now().After(deadline) {
 			return true, false
@@ -359,8 +414,12 @@ func describeAutostart(manager serviceManager) string {
 }
 
 func printStatus(l layout) {
-	fmt.Println(colorBold("sbpanel " + version))
-	row := func(label, value string) { fmt.Printf("  %s  %s\n", padDisplay(label, 8), value) }
+	writeStatus(os.Stdout, l)
+}
+
+func writeStatus(w io.Writer, l layout) {
+	fmt.Fprintln(w, colorBold("sbpanel "+version))
+	row := func(label, value string) { fmt.Fprintf(w, "  %s  %s\n", padDisplay(label, 8), value) }
 	if !l.installed() {
 		if panel := findManualPanel(l.DataDir, runningPanels()); panel != nil {
 			row("服务", colorGreen("● 运行中")+colorDim(fmt.Sprintf("（PID %d，手动启动的，没有安装成服务；运行 sbpanel install 接管）", panel.PID)))
@@ -382,19 +441,25 @@ func printStatus(l layout) {
 	}
 	manager := managerFor(l)
 	status := manager.Status()
+	listen := l.panelListen()
 	row("服务", describeService(status))
-	if running := runningPanelVersion(l.panelListen()); status.Running && running != "" && running != version {
-		row("面板版本", running+colorDim("（在网页里升级的；命令行程序是 "+version+"）"))
+	if status.Running {
+		if running := runningPanelVersion(listen); running != "" && running != version {
+			row("面板版本", running+colorDim("（在网页里升级的；命令行程序是 "+version+"）"))
+		}
 	}
 	row("运行方式", manager.Describe())
 	row("开机自启", describeAutostart(manager))
 
-	for i, address := range panelURLs(l.panelListen()) {
+	for i, address := range panelURLs(listen) {
 		label := ""
 		if i == 0 {
 			label = "网页面板"
 		}
 		row(label, address)
+	}
+	if hint := sshTunnelHint(listen); hint != "" {
+		row("SSH 隧道", colorDim(hint))
 	}
 
 	kernelPath, kernelSource := activeKernelPath(l)
@@ -484,17 +549,19 @@ func currentNodeName(state *State) string {
 		return ""
 	}
 	if group.Now != tagAuto {
-		return group.Now + colorDim("（手动选择）")
+		return sanitizeTerminalText(group.Now) + colorDim("（手动选择）")
 	}
 	if auto, err := core.Group(ctx, tagAuto); err == nil && auto.Now != "" {
-		return auto.Now + colorDim("（自动选择）")
+		return sanitizeTerminalText(auto.Now) + colorDim("（自动选择）")
 	}
 	return "自动选择"
 }
 
 func testProxy(proxy *url.URL) (time.Duration, error) {
-	if host, _, err := net.SplitHostPort(proxy.Host); err == nil && net.ParseIP(host).IsUnspecified() {
-		proxy.Host = net.JoinHostPort("127.0.0.1", proxy.Port())
+	if host, port, err := net.SplitHostPort(proxy.Host); err == nil && (host == "" || net.ParseIP(host) != nil) {
+		proxyCopy := *proxy
+		proxyCopy.Host = net.JoinHostPort(loopbackForListen(host), port)
+		proxy = &proxyCopy
 	}
 	client := newHTTPClient(proxy, 10*time.Second)
 	started := time.Now()
@@ -592,7 +659,50 @@ func runListen(args []string) error {
 	return changePanelListen(l, args[0])
 }
 
+type fileSnapshot struct {
+	exists bool
+	data   []byte
+	perm   os.FileMode
+}
+
+func snapshotFile(path string) (fileSnapshot, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fileSnapshot{}, nil
+	}
+	if err != nil {
+		return fileSnapshot{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileSnapshot{}, err
+	}
+	return fileSnapshot{exists: true, data: data, perm: info.Mode().Perm()}, nil
+}
+
+func restoreFile(path string, snap fileSnapshot) error {
+	if !snap.exists {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	perm := snap.perm
+	if perm == 0 {
+		perm = 0o644
+	}
+	return writeFileAtomic(path, snap.data, perm)
+}
+
 func changePanelListen(l layout, address string) error {
+	manager := managerFor(l)
+	return changePanelListenWith(l, address, manager, canListen, func() error {
+		return doServiceAction(l, "restart")
+	})
+}
+
+func changePanelListenWith(l layout, address string, manager serviceManager,
+	probeListen func(string) bool, restart func() error) error {
 	address = strings.TrimSpace(address)
 	if !strings.Contains(address, ":") {
 		address = "0.0.0.0:" + address // just a port
@@ -600,29 +710,42 @@ func changePanelListen(l layout, address string) error {
 	if err := validateListen(address); err != nil {
 		return err
 	}
-	if address == l.panelListen() {
+	previous := l.panelListen()
+	if address == previous {
 		printOK("面板地址没有变化: %s", address)
 		return nil
 	}
-	if !canListen(address) {
+	running := manager.Status().Running
+	// While the panel is running on the same port, probing the new IP on that port
+	// hits EADDRINUSE against our own socket; restart will release and rebind it.
+	if !(running && samePort(address, previous)) && !probeListen(address) {
 		return fmt.Errorf("%s 已经被别的程序占用了，换一个端口", address)
+	}
+	previousEnv, err := snapshotFile(l.EnvFile)
+	if err != nil {
+		return err
 	}
 	if err := writeListenToEnvFile(l.EnvFile, address); err != nil {
 		return err
 	}
-	manager := managerFor(l)
+	rollbackEnv := func(cause error) error {
+		if rollbackErr := restoreFile(l.EnvFile, previousEnv); rollbackErr != nil {
+			return fmt.Errorf("%w（回滚 %s 失败: %v）", cause, l.EnvFile, rollbackErr)
+		}
+		return cause
+	}
 	if _, ok := manager.(systemdManager); ok {
 		// v0.1.0-dev units passed --listen; rewrite so the settings file wins.
 		if err := writeUnit(l); err != nil {
-			return err
+			return rollbackEnv(err)
 		}
 		if err := systemctl("daemon-reload"); err != nil {
-			return err
+			return rollbackEnv(err)
 		}
 	}
-	if manager.Status().Running {
-		if err := doServiceAction(l, "restart"); err != nil {
-			return err
+	if running {
+		if err := restart(); err != nil {
+			return rollbackEnv(err)
 		}
 	}
 	printOK("面板地址已改为 %s", address)

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  SING_BOX_VERSION: "1.14.11"
+  SING_BOX_SHA256: "95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e"
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -19,11 +23,26 @@ jobs:
           go-version: stable
           cache: false # no third-party modules, so nothing to cache
 
+      - name: Install sing-box
+        run: |
+          set -euo pipefail
+          archive="sing-box-${SING_BOX_VERSION}-linux-amd64-musl.tar.gz"
+          url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "${tmp}/${archive}" "${url}"
+          echo "${SING_BOX_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          tar -xzf "${tmp}/${archive}" -C "${tmp}"
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${tmp}/sing-box-${SING_BOX_VERSION}-linux-amd64-musl/sing-box" "${HOME}/.local/bin/sing-box"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          "${HOME}/.local/bin/sing-box" version
+
       - name: Lint
         run: make lint
 
       - name: Test
-        run: make test
+        run: make test-race
 
       - name: Shell scripts
         run: shellcheck install.sh scripts/*.sh

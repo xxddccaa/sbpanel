@@ -122,6 +122,7 @@ func (a *App) DeleteNode(ctx context.Context, subID, tag string) error {
 		if state.Selected != nil && state.Selected.SubID == subID && state.Selected.Tag == tag {
 			state.Selected = nil
 		}
+		state.pruneFavorites()
 		return nil
 	})
 	if err == nil {

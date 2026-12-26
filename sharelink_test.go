@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -523,5 +527,460 @@ func TestShadowsocksObfsOptionsTolerateTrailingSemicolon(t *testing.T) {
 		if _, err := parseShareLink("ss://" + userinfo + "@203.0.113.4:8388/?plugin=obfs-local;" + options); err == nil {
 			t.Errorf("options %q must still be rejected", options)
 		}
+	}
+}
+
+func TestParseShareLinksWithLimitRespectsCustomLimit(t *testing.T) {
+	many := strings.Repeat("trojan://pw@203.0.113.3:443#n\n", maxShareLinks+25)
+	if nodes, failures := parseShareLinks(many); len(nodes) != 0 || len(failures) != 1 {
+		t.Fatalf("parseShareLinks must keep maxShareLinks=%d limit: nodes=%d failures=%v", maxShareLinks, len(nodes), failures)
+	}
+	nodes, failures := parseShareLinksWithLimit(many, maxShareLinks+50)
+	if len(failures) != 0 || len(nodes) != maxShareLinks+25 {
+		t.Fatalf("parseShareLinksWithLimit(250): nodes=%d failures=%v", len(nodes), failures)
+	}
+	if links := splitShareLinksWithLimit(many, maxShareLinks+10); len(links) != maxShareLinks+11 {
+		t.Fatalf("splitShareLinksWithLimit should stop at limit+1=%d, got %d", maxShareLinks+11, len(links))
+	}
+	if nodes, failures := parseShareLinksWithLimit(many, maxShareLinks+10); len(nodes) != 0 || len(failures) != 1 {
+		t.Fatalf("over custom limit must fail: nodes=%d failures=%v", len(nodes), failures)
+	}
+}
+
+func TestParseSubscriptionShareLinkPlainAndBase64(t *testing.T) {
+	userinfo := base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:pw"))
+	links := []string{
+		"vless://" + testUUID + "@203.0.113.9:443?security=reality&sni=www.example.com&fp=chrome&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=ab12#HK",
+		vmessLink(t, `{"ps":"VM","add":"cdn.example.net","port":"443","id":"`+testUUID+`","net":"ws","host":"ws.example.com","path":"/vm","tls":"tls"}`),
+		"trojan://pw@203.0.113.3:443?sni=t.example.com#HK",
+		"trojan://pw@203.0.113.3:443?sni=t.example.com#HK", // exact duplicate should be deduplicated
+		"ss://" + userinfo + "@203.0.113.4:8388/?plugin=obfs-local;obfs=http;obfs-host=cdn.example.com#SS",
+		testHy2Link,
+		"hysteria2://pw@203.0.113.8:443/?sni=hy.example.com#HY2-Full",
+		"tuic://" + testUUID + ":pw@203.0.113.6:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=t.example.com#TUIC",
+	}
+	plain := "\ufeff" + strings.Join(links, "\r\n") + "\r\n"
+
+	wrappedStd := base64.StdEncoding.EncodeToString([]byte(plain))
+	wrappedStd = wrappedStd[:20] + "\n" + wrappedStd[20:40] + "\r\n" + wrappedStd[40:]
+
+	payloads := map[string][]byte{
+		"plain":           []byte(plain),
+		"base64-std":      []byte(base64.StdEncoding.EncodeToString([]byte(plain))),
+		"base64-raw-std":  []byte(base64.RawStdEncoding.EncodeToString([]byte(plain))),
+		"base64-url":      []byte(base64.URLEncoding.EncodeToString([]byte(plain))),
+		"base64-raw-url":  []byte(base64.RawURLEncoding.EncodeToString([]byte(plain))),
+		"base64-wrapped":  []byte(wrappedStd),
+		"base64-with-bom": append([]byte("\xef\xbb\xbf"), []byte(base64.StdEncoding.EncodeToString([]byte(plain)))...),
+	}
+	wantTags := []string{"HK", "VM", "HK 2", "SS", "by-hy2-30022", "HY2-Full", "TUIC"}
+
+	for name, body := range payloads {
+		t.Run(name, func(t *testing.T) {
+			res, err := parseSubscriptionDetailed(body)
+			if err != nil {
+				t.Fatalf("parseSubscriptionDetailed failed: %v", err)
+			}
+			if res.Skipped != 0 || len(res.Warnings) != 0 {
+				t.Fatalf("unexpected skipped=%d warnings=%v", res.Skipped, res.Warnings)
+			}
+			var gotTags []string
+			for _, node := range res.Nodes {
+				gotTags = append(gotTags, node.Tag)
+				var rawObj map[string]any
+				if err := json.Unmarshal(node.Raw, &rawObj); err != nil {
+					t.Fatalf("node %s invalid raw JSON: %v", node.Tag, err)
+				}
+				if rawObj["tag"] != node.Tag {
+					t.Fatalf("node tag %q != raw tag %v", node.Tag, rawObj["tag"])
+				}
+			}
+			if !reflect.DeepEqual(gotTags, wantTags) {
+				t.Fatalf("tags = %v, want %v", gotTags, wantTags)
+			}
+			sub := &Subscription{ID: "s1", Name: "sub", Nodes: res.Nodes}
+			if _, err := generateConfig(buildInput{
+				Settings: defaultSettings(), Subs: []*Subscription{sub},
+				ClashAddr: "127.0.0.1:19090", ClashSecret: "x",
+			}); err != nil {
+				t.Fatalf("generateConfig failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseSubscriptionShareLinkSkipsInvalidWithoutLeakingSecrets(t *testing.T) {
+	secret := "SUPER_SECRET_TOKEN_98765"
+	userinfo := base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:" + secret))
+	lines := []string{
+		"vless://" + testUUID + "@203.0.113.9:443?security=tls&sni=ok.example.com#valid-1",
+		"hy2://" + secret + "@example.com:443/?pinSHA256=" + secret + "#bad-pin",
+		"vless://" + secret + "@example.com:443?type=xhttp&security=tls#bad-xhttp",
+		"ss://" + userinfo + "@203.0.113.4:8388/?plugin=v2ray-plugin;tls;cert=/etc/passwd#bad-plugin",
+		"ssr://" + secret,
+		"trojan://" + secret + "@example.com:443?ech=" + secret + "#bad-ech",
+		"not-a-link-" + secret,
+		"trojan://pw@203.0.113.3:443?sni=t.example.com#valid-2",
+	}
+	body := base64.StdEncoding.EncodeToString([]byte(strings.Join(lines, "\n")))
+
+	res, err := parseSubscriptionDetailed([]byte(body))
+	if err != nil {
+		t.Fatalf("mixed share-link subscription should succeed: %v", err)
+	}
+	if len(res.Nodes) != 2 || res.Nodes[0].Tag != "valid-1" || res.Nodes[1].Tag != "valid-2" {
+		t.Fatalf("unexpected nodes: %+v", res.Nodes)
+	}
+	if res.Skipped != 6 || len(res.Warnings) != 6 {
+		t.Fatalf("skipped=%d warnings=%v, want 6", res.Skipped, res.Warnings)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(strings.ToLower(w), strings.ToLower(secret)) || strings.Contains(w, "/etc/passwd") {
+			t.Fatalf("warning leaked secret or path: %q", w)
+		}
+	}
+}
+
+func TestParseSubscriptionShareLinkAllInvalidOrOverLimitNoLeak(t *testing.T) {
+	secret := "TOPSECRET_ALL_BAD_42"
+	allInvalid := strings.Join([]string{
+		"vless://" + secret + "@example.com:443?security=reality#missing-pbk",
+		"hy2://" + secret + "@example.com:443/?pinSHA256=" + secret,
+		"ss://" + secret,
+		"ssr://" + secret,
+	}, "\n")
+	for name, body := range map[string][]byte{
+		"plain all invalid":  []byte(allInvalid),
+		"base64 all invalid": []byte(base64.StdEncoding.EncodeToString([]byte(allInvalid))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes, err := parseSubscription(body)
+			if err == nil || len(nodes) != 0 {
+				t.Fatalf("expected error, got nodes=%d err=%v", len(nodes), err)
+			}
+			if !strings.Contains(err.Error(), "共跳过 4 条") {
+				t.Fatalf("error should summarize skipped count, got: %v", err)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), strings.ToLower(secret)) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		})
+	}
+
+	overLimit := strings.Repeat("trojan://"+secret+"@203.0.113.3:443#n\n", maxSubscriptionShareLinks+1)
+	for name, body := range map[string][]byte{
+		"plain over limit":  []byte(overLimit),
+		"base64 over limit": []byte(base64.RawStdEncoding.EncodeToString([]byte(overLimit))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes, err := parseSubscription(body)
+			if err == nil || len(nodes) != 0 {
+				t.Fatalf("expected limit error, got nodes=%d err=%v", len(nodes), err)
+			}
+			if !strings.Contains(err.Error(), strconv.Itoa(maxSubscriptionShareLinks)) {
+				t.Fatalf("error should mention limit %d, got: %v", maxSubscriptionShareLinks, err)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), strings.ToLower(secret)) {
+				t.Fatalf("limit error leaked secret: %v", err)
+			}
+		})
+	}
+
+	// Base64-wrapped HTML or Clash YAML must not be misclassified as share-link lists.
+	for name, tc := range map[string]struct {
+		raw  string
+		want string
+	}{
+		"base64 html":          {raw: "<!doctype html><html><a href=\"https://example.com\">x</a></html>", want: "网页"},
+		"base64 invalid clash": {raw: "port: 7890\nproxies:\n  - name: a\n", want: "Clash 订阅里没有找到可用的节点"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			encoded := base64.StdEncoding.EncodeToString([]byte(tc.raw))
+			if _, err := parseSubscription([]byte(encoded)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want mention of %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseSubscriptionUserInfo(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want *SubscriptionUserInfo
+	}{
+		{
+			name: "standard full",
+			raw:  "upload=1024; download=2048; total=10737418240; expire=1798761600",
+			want: &SubscriptionUserInfo{Upload: 1024, Download: 2048, Total: 10737418240, Expire: 1798761600},
+		},
+		{
+			name: "case insensitive and extra whitespace",
+			raw:  "  UPLOAD = 10 ; ; Download=20 ; TOTAL=30 ; Expire = 40 ; ",
+			want: &SubscriptionUserInfo{Upload: 10, Download: 20, Total: 30, Expire: 40},
+		},
+		{
+			name: "partial fields",
+			raw:  "total=500000; expire=1800000000",
+			want: &SubscriptionUserInfo{Total: 500000, Expire: 1800000000},
+		},
+		{
+			name: "zero values remain valid",
+			raw:  "upload=0; download=0; expire=0",
+			want: &SubscriptionUserInfo{Upload: 0, Download: 0, Expire: 0},
+		},
+		{
+			name: "ignores negative malformed and unknown fields",
+			raw:  "upload=-5; download=123; total=abc; expire=+99; extra=1; badpart",
+			want: &SubscriptionUserInfo{Download: 123},
+		},
+		{
+			name: "all invalid returns nil",
+			raw:  "upload=-1; download=1.5; total=99999999999999999999999; expire=nan; foo=123",
+			want: nil,
+		},
+		{
+			name: "empty returns nil",
+			raw:  "   ;  ; ",
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseSubscriptionUserInfo(tc.raw)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("parseSubscriptionUserInfo(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseSubscriptionFilterNodesByKeywords(t *testing.T) {
+	nodes := []Node{
+		{Tag: "剩余流量：50GB", Type: "trojan", Raw: json.RawMessage(`{"type":"trojan","tag":"剩余流量：50GB"}`)},
+		{Tag: "到期时间：2026-12-31", Type: "trojan", Raw: json.RawMessage(`{"type":"trojan","tag":"到期时间：2026-12-31"}`)},
+		{Tag: "最新官网 example.com", Type: "trojan", Raw: json.RawMessage(`{"type":"trojan","tag":"最新官网 example.com"}`)},
+		{Tag: "HK-01 VIP", Type: "vless", Raw: json.RawMessage(`{"type":"vless","tag":"HK-01 VIP"}`)},
+		{Tag: "ss-chain", Type: "shadowsocks", Raw: json.RawMessage(`{"type":"shadowsocks","tag":"ss-chain","detour":"helper-官网"}`)},
+		{Tag: "helper-官网", Type: "shadowtls", Helper: true, Raw: json.RawMessage(`{"type":"shadowtls","tag":"helper-官网","detour":"helper-root"}`)},
+		{Tag: "helper-root", Type: "vless", Helper: true, Raw: json.RawMessage(`{"type":"vless","tag":"helper-root"}`)},
+		{Tag: "filtered-with-detour", Type: "shadowsocks", Raw: json.RawMessage(`{"type":"shadowsocks","tag":"filtered-with-detour","detour":"orphan-helper"}`)},
+		{Tag: "orphan-helper", Type: "shadowtls", Helper: true, Raw: json.RawMessage(`{"type":"shadowtls","tag":"orphan-helper"}`)},
+	}
+
+	// Empty / whitespace keywords keep nodes unchanged.
+	unchanged, err := filterNodesByKeywords(nodes, []string{"", "   "})
+	if err != nil || len(unchanged) != len(nodes) {
+		t.Fatalf("empty keywords should keep all nodes: len=%d err=%v", len(unchanged), err)
+	}
+
+	// Filter info pseudo-nodes and case-insensitive match, keeping active detour helpers
+	// and dropping orphaned helper.
+	filtered, err := filterNodesByKeywords(nodes, []string{" 剩余流量 ", "到期时间", "官网", "filtered-with-detour", "  "})
+	if err != nil {
+		t.Fatalf("filterNodesByKeywords failed: %v", err)
+	}
+	var gotTags []string
+	for _, node := range filtered {
+		gotTags = append(gotTags, node.Tag)
+	}
+	wantTags := []string{"HK-01 VIP", "ss-chain", "helper-官网", "helper-root"}
+	if !reflect.DeepEqual(gotTags, wantTags) {
+		t.Fatalf("filtered tags = %v, want %v", gotTags, wantTags)
+	}
+
+	// Filtering out all selectable nodes must fail with a clear Chinese error.
+	if _, err := filterNodesByKeywords(nodes, []string{"剩余流量", "到期时间", "官网", "vip", "ss-chain", "filtered"}); err == nil || !strings.Contains(err.Error(), "关键词过滤") {
+		t.Fatalf("expected keyword filter error when no nodes remain, got %v", err)
+	}
+}
+
+func TestShareLinkSubscriptionEndToEndUserInfoAndExcludeKeywords(t *testing.T) {
+	defer func(saved func(int) time.Duration) { retryDelay = saved }(retryDelay)
+	retryDelay = func(int) time.Duration { return time.Millisecond }
+
+	subLinks := strings.Join([]string{
+		"trojan://pw@203.0.113.1:443?sni=info.example.com#剩余流量：100GB",
+		"trojan://pw@203.0.113.1:443?sni=info.example.com#到期时间：2027-01-01",
+		"trojan://pw@203.0.113.1:443?sni=info.example.com#官网：example.com",
+		"trojan://pw@203.0.113.2:443?sni=hk.example.com#香港 01",
+		"vless://" + testUUID + "@203.0.113.3:443?security=tls&sni=jp.example.com#Japan 01",
+		"hy2://TOPSECRET@example.com:443/?pinSHA256=BAD#skipped-bad",
+	}, "\n")
+	encodedSub := base64.StdEncoding.EncodeToString([]byte(subLinks))
+
+	headerValue := "upload=1048576; download=2097152; total=10737418240; expire=1893456000"
+	failFetch := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failFetch {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if headerValue != "" {
+			w.Header().Set("Subscription-Userinfo", headerValue)
+		}
+		w.Write([]byte(encodedSub))
+	}))
+	defer server.Close()
+
+	// Verify backward-compatible fetchSubscription populates sub.UserInfo and preserves it on failure.
+	directSub := &Subscription{URL: server.URL + "/sub"}
+	body, err := fetchSubscription(context.Background(), directSub, nil)
+	if err != nil || len(body) == 0 {
+		t.Fatalf("fetchSubscription failed: %v", err)
+	}
+	wantInfo := &SubscriptionUserInfo{Upload: 1048576, Download: 2097152, Total: 10737418240, Expire: 1893456000}
+	if !reflect.DeepEqual(directSub.UserInfo, wantInfo) {
+		t.Fatalf("fetchSubscription UserInfo = %+v, want %+v", directSub.UserInfo, wantInfo)
+	}
+	failFetch = true
+	if _, err := fetchSubscription(context.Background(), directSub, nil); err == nil {
+		t.Fatal("expected fetchSubscription failure")
+	}
+	if !reflect.DeepEqual(directSub.UserInfo, wantInfo) {
+		t.Fatalf("failed fetchSubscription must preserve previous UserInfo, got %+v", directSub.UserInfo)
+	}
+	failFetch = false
+
+	// End-to-end App flow: AddSubscription -> View -> reload from disk -> EditSubscription -> filter-all failure.
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	store, err := OpenStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := NewCore(fixedBinary("sing-box"), filepath.Join(dir, "config.json"), dir, "127.0.0.1:1", "x")
+	app := NewApp(store, core, &fakeChecker{}, NewKernel("", filepath.Join(dir, "kernel")),
+		AppPaths{Config: filepath.Join(dir, "config.json"), RuleSet: filepath.Join(dir, "rules"), Temp: dir})
+
+	ctx := context.Background()
+	subID, err := app.AddSubscription(ctx, SubscriptionInput{
+		Name:            "Airport",
+		URL:             server.URL + "/sub",
+		ExcludeKeywords: []string{" 剩余流量 ", "到期时间", "官网", ""},
+	})
+	if err != nil {
+		t.Fatalf("AddSubscription failed: %v", err)
+	}
+
+	view := app.View(ctx)
+	if len(view.Subscriptions) != 1 {
+		t.Fatalf("subscriptions = %d, want 1", len(view.Subscriptions))
+	}
+	sv := view.Subscriptions[0]
+	if !reflect.DeepEqual(sv.UserInfo, wantInfo) {
+		t.Fatalf("view UserInfo = %+v, want %+v", sv.UserInfo, wantInfo)
+	}
+	if !reflect.DeepEqual(sv.ExcludeKeywords, []string{"剩余流量", "到期时间", "官网"}) {
+		t.Fatalf("view ExcludeKeywords = %v", sv.ExcludeKeywords)
+	}
+	if len(sv.Nodes) != 2 || sv.Nodes[0].Tag != "香港 01" || sv.Nodes[1].Tag != "Japan 01" {
+		t.Fatalf("view Nodes = %+v, want 香港 01 and Japan 01", sv.Nodes)
+	}
+
+	// Verify state.json persistence and cloneState deep copy isolation.
+	reloaded, err := OpenStore(statePath)
+	if err != nil {
+		t.Fatalf("OpenStore reload failed: %v", err)
+	}
+	snap1 := reloaded.Snapshot()
+	snap2 := reloaded.Snapshot()
+	if !reflect.DeepEqual(snap1.Subscriptions[0].UserInfo, wantInfo) {
+		t.Fatalf("persisted UserInfo = %+v, want %+v", snap1.Subscriptions[0].UserInfo, wantInfo)
+	}
+	snap1.Subscriptions[0].UserInfo.Upload = 999
+	snap1.Subscriptions[0].ExcludeKeywords[0] = "mutated"
+	if snap2.Subscriptions[0].UserInfo.Upload != wantInfo.Upload || snap2.Subscriptions[0].ExcludeKeywords[0] != "剩余流量" {
+		t.Fatal("cloneState must deep-copy UserInfo and ExcludeKeywords")
+	}
+
+	// EditSubscription changing ExcludeKeywords triggers re-fetch and updates nodes.
+	if err := app.EditSubscription(ctx, subID, SubscriptionInput{
+		Name:            "Airport",
+		URL:             server.URL + "/sub",
+		ExcludeKeywords: []string{"剩余流量", "到期时间", "官网", "japan"},
+	}); err != nil {
+		t.Fatalf("EditSubscription failed: %v", err)
+	}
+	view = app.View(ctx)
+	if len(view.Subscriptions[0].Nodes) != 1 || view.Subscriptions[0].Nodes[0].Tag != "香港 01" {
+		t.Fatalf("nodes after EditSubscription = %+v, want only 香港 01", view.Subscriptions[0].Nodes)
+	}
+
+	// EditSubscription omitting ExcludeKeywords preserves existing keywords without re-fetching.
+	if err := app.EditSubscription(ctx, subID, SubscriptionInput{
+		Name: "Airport Renamed",
+		URL:  server.URL + "/sub",
+	}); err != nil {
+		t.Fatalf("EditSubscription rename failed: %v", err)
+	}
+	view = app.View(ctx)
+	if !reflect.DeepEqual(view.Subscriptions[0].ExcludeKeywords, []string{"剩余流量", "到期时间", "官网", "japan"}) {
+		t.Fatalf("omitting ExcludeKeywords must keep existing keywords, got %v", view.Subscriptions[0].ExcludeKeywords)
+	}
+
+	// EditSubscription with empty slice explicitly clears keywords and restores filtered nodes.
+	headerValue = ""
+	if err := app.EditSubscription(ctx, subID, SubscriptionInput{
+		Name:            "Airport Renamed",
+		URL:             server.URL + "/sub",
+		ExcludeKeywords: []string{},
+	}); err != nil {
+		t.Fatalf("EditSubscription clear keywords failed: %v", err)
+	}
+	view = app.View(ctx)
+	if len(view.Subscriptions[0].ExcludeKeywords) != 0 || len(view.Subscriptions[0].Nodes) != 5 {
+		t.Fatalf("clearing keywords should restore all 5 valid nodes: kw=%v nodes=%d",
+			view.Subscriptions[0].ExcludeKeywords, len(view.Subscriptions[0].Nodes))
+	}
+	if view.Subscriptions[0].UserInfo != nil {
+		t.Fatalf("missing Subscription-Userinfo header on successful update should clear stale UserInfo, got %+v",
+			view.Subscriptions[0].UserInfo)
+	}
+	headerValue = "upload=1048576; download=2097152; total=10737418240; expire=1893456000"
+	if err := app.EditSubscription(ctx, subID, SubscriptionInput{
+		Name:            "Airport Renamed",
+		URL:             server.URL + "/sub",
+		ExcludeKeywords: []string{"剩余流量", "到期时间", "官网", "japan"},
+	}); err != nil {
+		t.Fatalf("EditSubscription restore keywords failed: %v", err)
+	}
+
+	// Filtering out all nodes fails cleanly and preserves existing nodes and UserInfo.
+	if err := app.EditSubscription(ctx, subID, SubscriptionInput{
+		Name:            "Airport",
+		URL:             server.URL + "/sub",
+		ExcludeKeywords: []string{"剩余流量", "到期时间", "官网", "japan", "香港"},
+	}); err == nil || !strings.Contains(err.Error(), "关键词过滤") {
+		t.Fatalf("expected keyword filter error, got %v", err)
+	}
+	view = app.View(ctx)
+	if len(view.Subscriptions[0].Nodes) != 1 || !reflect.DeepEqual(view.Subscriptions[0].UserInfo, wantInfo) {
+		t.Fatalf("failed update must retain previous nodes and UserInfo: nodes=%+v info=%+v",
+			view.Subscriptions[0].Nodes, view.Subscriptions[0].UserInfo)
+	}
+
+	// Backward compatibility: legacy state.json without userInfo/excludeKeywords loads cleanly.
+	legacyPath := filepath.Join(dir, "legacy-state.json")
+	legacyJSON := `{"settings":{"listenAddr":"127.0.0.1","listenPort":10826,"dnsServer":"local","testUrl":"https://www.gstatic.com/generate_204","logLevel":"info"},"subscriptions":[{"id":"old1","name":"Legacy","url":"https://example.com/sub","updateVia":"auto","nodes":[]}]}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyStore, err := OpenStore(legacyPath)
+	if err != nil {
+		t.Fatalf("legacy state.json failed to load: %v", err)
+	}
+	legacySub := legacyStore.Snapshot().Subscriptions[0]
+	if legacySub.UserInfo != nil || legacySub.ExcludeKeywords != nil {
+		t.Fatalf("legacy sub should have nil UserInfo/ExcludeKeywords: %+v", legacySub)
+	}
+
+	// Regression: sing-box JSON subscription and SB-02 path/plugin safety still work.
+	if nodes, err := parseSubscription([]byte(fscarmenStyleSubscription)); err != nil || len(nodes) != 5 {
+		t.Fatalf("sing-box JSON regression: nodes=%d err=%v", len(nodes), err)
+	}
+	maliciousJSON := `{"outbounds":[{"type":"vless","tag":"evil","server":"203.0.113.10","server_port":443,"tls":{"enabled":true,"certificate_path":"/etc/passwd"}}]}`
+	if nodes, err := parseSubscription([]byte(maliciousJSON)); err == nil || len(nodes) != 0 {
+		t.Fatalf("SB-02 path injection must remain blocked: nodes=%d err=%v", len(nodes), err)
 	}
 }

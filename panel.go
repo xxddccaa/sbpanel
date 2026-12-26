@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -39,18 +40,22 @@ const (
 	panelWorkerEnv       = "SBPANEL_PANEL_WORKER" // "1" in the worker
 	panelReadyFDEnv      = "SBPANEL_READY_FD"     // fd the worker writes "ready" to
 	panelBaseVersionEnv  = "SBPANEL_BASE_VERSION" // and its version
+	panelLogFileEnv      = "SBPANEL_LOG_FILE"     // direct-mode log path for runtime rotation
 	panelRestartExitCode = 75                     // worker asks to be started again
 	panelReadyFD         = 3
 
 	panelDownloadTimeout = 10 * time.Minute
-	panelRestartDelay    = 1500 * time.Millisecond // lets the browser see "重启中"
 )
 
 var (
 	errPanelRestart = errors.New("panel restart requested")
 
+	// Replaced in tests to avoid sleeping 1.5s before restart callbacks.
+	panelRestartDelay = 1500 * time.Millisecond // lets the browser see "重启中"
 	// Long enough for app.Startup, which may wait for sing-box to come up.
 	panelReadyTimeout = 90 * time.Second
+	// Grace period after SIGTERM before force-killing an unresponsive worker.
+	panelStopTimeout = 15 * time.Second
 )
 
 func panelBinaryPath(dir string) string    { return filepath.Join(dir, "sbpanel") }
@@ -84,6 +89,8 @@ type panelSupervisor struct {
 	selfVersion  string
 	args         []string // `serve` arguments, passed on to the worker
 	readyTimeout time.Duration
+	stopTimeout  time.Duration // grace period before SIGKILL; defaults to panelStopTimeout
+	logOutput    io.Writer     // optional rotating log writer for direct background mode
 	signals      chan os.Signal
 }
 
@@ -98,7 +105,20 @@ func supervisePanel(dataDir string, args []string) error {
 		selfVersion:  version,
 		args:         args,
 		readyTimeout: panelReadyTimeout,
+		stopTimeout:  panelStopTimeout,
 		signals:      make(chan os.Signal, 4),
+	}
+	if logPath := strings.TrimSpace(os.Getenv(panelLogFileEnv)); logPath != "" {
+		logWriter, err := newRotatingLogWriter(logPath, maxLogBytes)
+		if err != nil {
+			log.Printf("打开轮转日志 %s 失败，继续使用当前输出: %v", logPath, err)
+		} else {
+			defer logWriter.Close()
+			prevOutput := log.Writer()
+			log.SetOutput(logWriter)
+			defer log.SetOutput(prevOutput)
+			supervisor.logOutput = logWriter
+		}
 	}
 	signal.Notify(supervisor.signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(supervisor.signals)
@@ -192,7 +212,15 @@ func (s *panelSupervisor) runWorker(binary string, trial bool) workerResult {
 		panelReadyFDEnv+"="+strconv.Itoa(panelReadyFD),
 		panelBaseVersionEnv+"="+s.selfVersion,
 	)
-	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
+	command.Stdin = os.Stdin
+	if s.logOutput != nil {
+		command.Stdout = s.logOutput
+		command.Stderr = s.logOutput
+		// Prevent a stray grandchild holding the log pipe open from blocking Wait.
+		command.WaitDelay = 2 * time.Second
+	} else {
+		command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	}
 	command.ExtraFiles = []*os.File{readyWrite} // becomes fd 3
 	setParentDeathSignal(command)
 	if err := command.Start(); err != nil {
@@ -209,12 +237,43 @@ func (s *panelSupervisor) runWorker(binary string, trial bool) workerResult {
 	exited := make(chan error, 1)
 	go func() { exited <- command.Wait() }()
 
-	var timeout <-chan time.Time
-	if trial {
-		timer := time.NewTimer(s.readyTimeout)
-		defer timer.Stop()
-		timeout = timer.C
+	stopTimeout := s.stopTimeout
+	if stopTimeout <= 0 {
+		stopTimeout = panelStopTimeout
 	}
+
+	var trialTimer *time.Timer
+	var timeout <-chan time.Time
+	stopTrialTimer := func() {
+		if trialTimer != nil {
+			trialTimer.Stop()
+			trialTimer = nil
+		}
+		timeout = nil
+	}
+	if trial {
+		trialTimer = time.NewTimer(s.readyTimeout)
+		defer stopTrialTimer()
+		timeout = trialTimer.C
+	}
+
+	// One cancelable timer guards both shutdown and trial timeout so an unresponsive
+	// worker cannot hang forever and an early exit cancels the timer immediately.
+	var killTimer *time.Timer
+	var killCh <-chan time.Time
+	armKill := func() {
+		if killTimer != nil {
+			return
+		}
+		killTimer = time.NewTimer(stopTimeout)
+		killCh = killTimer.C
+	}
+	defer func() {
+		if killTimer != nil {
+			killTimer.Stop()
+		}
+	}()
+
 	result := workerResult{exitCode: -1}
 	markReady := func(ok bool) {
 		ready = nil
@@ -222,7 +281,7 @@ func (s *panelSupervisor) runWorker(binary string, trial bool) workerResult {
 			return
 		}
 		result.ready = true
-		timeout = nil
+		stopTrialTimer()
 		if trial {
 			_ = os.Remove(panelPendingPath(s.dir)) // the new version has proven itself
 		}
@@ -234,28 +293,37 @@ func (s *panelSupervisor) runWorker(binary string, trial bool) workerResult {
 		case <-timeout:
 			log.Printf("新版本 %s 内没有启动完成，结束它", s.readyTimeout)
 			result.timedOut = true
+			stopTrialTimer()
 			_ = command.Process.Signal(syscall.SIGTERM)
-			timeout = nil
-			go func() {
-				time.Sleep(15 * time.Second)
-				_ = command.Process.Kill()
-			}()
+			armKill()
 		case sig := <-s.signals:
 			result.stopped = true
+			stopTrialTimer()
 			_ = command.Process.Signal(sig)
+			armKill()
+		case <-killCh:
+			killCh = nil
+			log.Printf("面板在 %s 内没有退出，强制结束", stopTimeout)
+			_ = command.Process.Kill()
 		case err := <-exited:
-			if ready != nil && !result.timedOut {
+			if ready != nil && !result.timedOut && !result.stopped {
 				// "ready" may still sit in the pipe; the pipe closed when the worker exited.
+				drainTimer := time.NewTimer(2 * time.Second)
 				select {
 				case ok := <-ready:
 					markReady(ok)
-				case <-time.After(2 * time.Second):
+				case <-drainTimer.C:
 				}
+				drainTimer.Stop()
 			}
 			var exitErr *exec.ExitError
 			switch {
-			case err == nil:
-				result.exitCode = 0
+			case err == nil || errors.Is(err, exec.ErrWaitDelay):
+				if command.ProcessState != nil && command.ProcessState.ExitCode() >= 0 {
+					result.exitCode = command.ProcessState.ExitCode()
+				} else {
+					result.exitCode = 0
+				}
 			case errors.As(err, &exitErr) && exitErr.ExitCode() >= 0:
 				result.exitCode = exitErr.ExitCode()
 			case errors.As(err, &exitErr):

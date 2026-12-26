@@ -46,6 +46,7 @@
 | `Settings` | `settings` | `Settings` | 代理、DNS、测速、日志与分流配置 |
 | `Subscriptions` | `subscriptions` | `[]*Subscription` | 已添加订阅列表 |
 | `Selected` | `selected` | `*NodeRef` | 手动选中节点；`nil` 表示走 `auto`（urltest） |
+| `Favorites` | `favorites` | `[]NodeRef` | 收藏置顶节点列表；订阅更新/删除/备份导入时通过 `pruneFavorites` 自动清理失效、重复或 Helper 引用 |
 | `CoreEnabled` | `coreEnabled` | `bool` | 用户期望的代理开关状态（面板重启后自动恢复） |
 | `ClashPort` | `clashPort` | `int` | 本机 `127.0.0.1` 随机分配的 Clash API 端口 |
 | `ClashSecret` | `clashSecret` | `string` | 随机 24 位 Clash API Bearer 密钥 |
@@ -61,12 +62,18 @@
 | `DNSStrategy` | `dnsStrategy` | `""` | `""` / `prefer_ipv4` / `prefer_ipv6` / `ipv4_only` / `ipv6_only` |
 | `TestURL` | `testUrl` | `"https://www.gstatic.com/generate_204"` | `http://` 或 `https://` 合法 URL |
 | `LogLevel` | `logLevel` | `"info"` | `trace` / `debug` / `info` / `warn` / `error` / `fatal` / `panic` |
-| `BypassChina` | `bypassChina` | `false` | 开启前须确保 `geosite-cn.srs` 与 `geoip-cn.srs` 已就绪 |
+| `BypassChina` | `bypassChina` | `false` | 开启前须确保 `geosite-cn.srs` 与 `geoip-cn.srs` 已就绪（无规则启动代理时允许先临时降级并在后台自举） |
 
-### `Subscription`、`Node` 与 `NodeRef`
-- **`Subscription`**：`id`（10 位随机小写串）、`name`（全局去重）、`kind`（空 = 订阅地址；`manual` = 粘贴分享链接的“手动添加”组，全局至多一个，`url` 为空，不参与更新/定时/编辑）、`url`（唯一校验，含敏感密钥）、`userAgent`、`intervalHours`（`0..720`，默认 `0` 手动）、`updateVia`（`auto` / `proxy` / `direct`，兼容迁移旧字段 `viaProxy`）、`updatedVia`、`updatedAt`、`attemptedAt`、`lastError`、`nodes`。
-- **`Node`**：`tag`、`type`、`server`、`port`、`helper`（若被同订阅其他节点的 `detour` 引用则为 `true`，不可单独选择）、`raw`（原样压缩保存的 sing-box outbound JSON）。
-- **`NodeRef`**：`{ subId, tag }`，独立于生成配置中去重后的最终 tag，保证跨订阅重名或部分节点被剔除时选中状态不漂移。
+### `Subscription`、`SubscriptionUserInfo`、`Node` 与 `NodeRef`
+- **`Subscription`**：`id`（10 位随机小写串）、`name`（全局去重）、`kind`（空 = 订阅地址；`manual` = 粘贴分享链接的“手动添加”组，全局至多一个，`url` 为空，不参与更新/定时/编辑）、`url`（唯一校验，含敏感密钥）、`userAgent`、`intervalHours`（`0..720`，默认 `0` 手动）、`updateVia`（`auto` / `proxy` / `direct`，兼容迁移旧字段 `viaProxy`）、`updatedVia`、`updatedAt`、`attemptedAt`、`lastError`、`userInfo`（可选 `*SubscriptionUserInfo`）、`excludeKeywords`（可选 `[]string`，大小写不敏感去重）、`nodes`。
+- **`SubscriptionUserInfo`**：从 HTTP 响应头 `Subscription-Userinfo` 解析的流量与到期元数据，含非负整数 `upload`、`download`、`total`（字节）与 `expire`（Unix 秒）；无合法字段时为 `nil`。
+- **`Node`**：`tag`、`type`、`server`、`port`、`helper`（若被同订阅其他节点的 `detour` 引用或被关键词过滤时仍被存活节点依赖，则为 `true`，不可单独选择）、`raw`（原样压缩保存的 sing-box outbound JSON）。
+- **`NodeRef`**：`{ subId, tag }`，独立于生成配置中去重后的最终 tag，保证跨订阅重名或部分节点被剔除时选中与收藏状态不漂移。
+
+### `BackupPayload`（`backup.go`，导出/导入快照）
+- 版本固定为 `version: 1`，单文件上限 `16 MiB`、最多 `200` 个订阅、`20000` 个节点，要求单个严格 JSON 对象且拒绝尾随内容。
+- 包含 `version`、`exportedAt`、`panelVersion`、`settings`、`subscriptions`、`selected`、`favorites`、`coreEnabled`。
+- 有意省略宿主机本地运行态字段（`ClashPort`、`ClashSecret`、`RuleSetsUpdatedAt`），导入时保留目标机原有值并重置订阅 `AttemptedAt` / `LastError`。
 
 ## 4. 环境配置文件（`sbpanel.env`）
 `EnvironmentFile` 风格纯文本（`0644`），CLI 修改 `SBPANEL_LISTEN` 时保留用户手动添加的其他键：
@@ -74,4 +81,5 @@
 - `SBPANEL_DATA`：数据目录覆盖
 - `SBPANEL_SING_BOX`：系统 `sing-box` 可执行文件路径覆盖
 - `SBPANEL_ALLOWED_HOSTS`：允许访问面板的额外域名（逗号或空白分隔，`*` 关闭检查）
+- `SBPANEL_ALLOWED_CIDRS`：允许访问面板的来源 IP 或 CIDR 网段（逗号分隔，留空允许全部；也可经 `--allowed-cidrs` 显式覆盖）
 - `SBPANEL_SERVICE_MANAGER`：设为 `direct` 时强制使用后台进程模式

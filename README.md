@@ -131,6 +131,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xxddccaa/sbpanel/main/instal
 | `sbpanel status` | 服务状态、面板地址、sing-box 版本、当前节点，并实际测一次代理是否可用 |
 | `sbpanel url` | 只打印当前网页面板地址并立刻退出（不进管理菜单） |
 | `sbpanel open` | 在桌面环境直接用浏览器打开面板；无桌面服务器环境则打印面板地址 |
+| `sbpanel env [--unset]` | 输出终端代理环境变量（支持 `eval "$(sbpanel env)"`，`--unset` 取消；也支持 `--data`、`--listen`） |
+| `sbpanel switch [--list\|--auto\|--fastest\|<关键词>]` | 终端查看节点列表、切回自动选择、测速并选最快，或按关键词切换节点（无参数且在终端中运行时交互选择） |
 | `sbpanel start` / `stop` / `restart` | 启动、停止、重启（停止时代理也会一起停） |
 | `sbpanel enable` / `disable` | 开启、关闭开机自启（只有 systemd 服务方式支持） |
 | `sbpanel logs [-f]` | 查看日志，`-f` 持续输出（systemd 方式读 journald，后台进程方式读日志文件） |
@@ -156,9 +158,11 @@ sbpanel v0.2.0
 
 ## 安全
 
-- **面板没有密码**，能访问面板端口的人都能操作它（包括看到订阅地址和节点密码）。只在可信的局域网里开放，或者按下面的方法只监听本机。
+- **面板没有密码**，能访问面板端口的人都能操作它（包括查看订阅地址、导出的配置备份和代理设置）。只在可信的局域网里开放，或者按下面的方法限制来源网段或只监听本机。
 - 修改类请求有 CSRF 防护，跨站请求会被拒绝。
 - 防 DNS 重绑定：只接受用 IP 地址或 `localhost` 打开面板。用域名访问（比如前面加了反向代理）时，在 `sbpanel.env` 里加上 `SBPANEL_ALLOWED_HOSTS=panel.example.com`（多个用逗号分隔），然后 `sbpanel restart`。
+- **来源 IP / 网段白名单**：默认允许所有来源 IP 访问。可以通过启动参数 `--allowed-cidrs` 或在 `sbpanel.env` 里加上 `SBPANEL_ALLOWED_CIDRS=127.0.0.1/32,192.168.1.0/24,::1/128`（逗号分隔的单个 IP 或 CIDR，修改后 `sbpanel restart` 生效）来限制访问来源。校验直接使用 TCP 对端地址，忽略 `X-Forwarded-For` 等请求头；配置语法无效时会拒绝所有访问。本机回环对 `GET`/`HEAD /api/health` 的探活仍会放行，避免影响 CLI 健康检查。
+- **配置、日志与错误信息脱敏**：通过 `/api/config` 查看生成的 `sing-box` 配置时，密码、UUID、密钥、公钥、`short_id`、`token` 等敏感字段会自动打码（长度大于 16 位保留首尾各 4 位，9～16 位保留首尾各 2 位，8 位及以内全部隐为 `***`）。订阅下载与分享链接解析报错会剥离地址和链接原文；`sing-box` 原始输出日志（`stdout`/`stderr`）与 `sing-box check` 报错会对配置中的敏感凭据及 `Authorization` / `Proxy-Authorization` / `Bearer` 头做内容级打码；所有 Clash API 报错（含节点切换、测速、分组查询与连接接口）会遮罩内部 Clash API 密钥（`[REDACTED]`）。
 - 用 systemd 运行时，服务以临时用户（`DynamicUser`）身份运行，不需要 root，也不能改动系统文件。少数系统不支持这些沙箱选项，会自动改用普通的 systemd 服务。
 - **面板走的是明文 HTTP。** 默认监听 `0.0.0.0:8091`，方便在局域网里用。在公网服务器上，建议只监听本机，再用 SSH 隧道访问：
 
@@ -173,12 +177,19 @@ sbpanel v0.2.0
 
 ## 目前的限制
 
-- **只支持 sing-box JSON 格式的订阅**，base64 编码过的也可以。
-  - [fscarmen/sing-box](https://github.com/fscarmen/sing-box) 脚本的订阅：用 `http://服务器:端口/UUID/sing-box` 这个地址。
-  - Clash YAML，以及一整份由分享链接组成的订阅（base64 链接列表）会提示“暂不支持”，在[计划](ROADMAP.md)里。
+- **订阅格式**：支持三种订阅格式（均可直接返回原文或 Base64 编码）：
+  - **sing-box JSON**：如 [fscarmen/sing-box](https://github.com/fscarmen/sing-box) 脚本的 `http://服务器:端口/UUID/sing-box` 地址。
+  - **分享链接列表**：一整份由分享链接组成的订阅（明文或 Base64 编码），单次最多 2000 条；单条无法转换或包含不安全字段的链接会被跳过并给出警告。
+  - **Clash / Mihomo YAML**：提取顶层 `proxies:` 段落中的受支持节点（单次最多 2000 个）。
 - **单条分享链接**可以直接粘贴添加：支持 `vless://`（含 REALITY）、`vmess://`、`trojan://`、`ss://`、`hy2://` / `hysteria2://`、`tuic://`。sing-box 实现不了的参数（如 hy2 的 `pinSHA256`、VLESS 的 `xhttp`、证书指纹 `pcs`、`ech`、`v2ray-plugin` 插件）会直接报错，不会悄悄丢掉。hy2 的跳端口（`mport`）支持。这类节点放在“手动添加”组里，没有订阅地址，不会自动更新，逐个删除。
-- 只提供本地代理（HTTP + SOCKS5），没有 TUN 透明代理。
-- 分流只有两种：“内网直连，其余走代理”，或者再加上“绕过大陆”。还不能自定义规则。
+- **已支持的日常功能**：
+  - 节点收藏置顶、仅看可用节点、测速并选最快。
+  - 实时连接列表与上传/下载网速（支持关闭单个或全部连接）。
+  - 日志增量刷新（`GET /api/logs?since=<seq>`）。
+  - 订阅已用流量与到期时间展示（解析 `Subscription-Userinfo` 响应头）、订阅排除关键词过滤。
+  - 配置一键导出与导入备份（含订阅、手动节点、代理设置与收藏，导入前校验并在启动失败时自动回滚）。
+- 只提供本地代理（HTTP + SOCKS5），没有 TUN 透明代理，也不计划支持局域网网关或按设备分流。
+- 分流只有两种：“内网直连，其余走代理”，或者再加上“绕过大陆”。不支持自定义分流规则与广告屏蔽规则集。
 - 当前 sing-box 不支持的节点（比如官方版本没有的 snell）会单独标成“不可用”，不影响其他节点。
 
 ## 文件位置
@@ -215,13 +226,18 @@ make dist        # 交叉编译所有架构，输出到 dist/
 | `service.go` | 运行方式：systemd 服务或后台进程，自动选择 |
 | `app.go` | 业务逻辑：订阅、选节点、测速、设置，以及失败回滚 |
 | `config.go` | 生成 sing-box 配置，用 `sing-box check` 校验并剔除不支持的节点 |
-| `subscription.go` | 下载订阅、识别格式、提取节点 |
+| `subscription.go` | 下载订阅、识别格式（sing-box JSON / 分享链接列表 / Clash YAML）、流量响应头与关键词过滤 |
+| `clash_yaml.go` | Clash / Mihomo YAML 订阅解析与节点转换（零外部依赖） |
 | `sharelink.go` | 把单条分享链接转成 sing-box 节点 |
 | `manual_nodes.go` | 粘贴的分享链接：导入、去重、逐个删除 |
 | `rules.go` | “绕过大陆”的规则文件 |
 | `kernel.go` | sing-box 内核：查版本、下载校验、切换、回退 |
 | `core.go` | sing-box 子进程管理、日志缓冲、clash API |
+| `connections.go` | 实时连接列表查询、关闭连接与 Clash API 错误密钥脱敏 |
 | `panel.go` | 在网页里升级 sbpanel：主进程（守护）与面板子进程、下载校验、试运行和回退 |
+| `backup.go` | 配置备份导出与导入校验 |
+| `cli_ops.go` | 终端代理环境变量（`env`）与节点切换（`switch`）子命令 |
+| `redact.go` | 查看 `/api/config` 时的敏感字段自动打码 |
 | `server.go` | HTTP 接口 |
 | `store.go` | 状态保存（原子写入） |
 | `transfer.go` | 下载工具：先走代理再直连 |

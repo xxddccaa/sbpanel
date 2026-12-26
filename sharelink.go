@@ -20,7 +20,10 @@ import (
 // strconv and json errors all quote their input and are replaced by fixed messages.
 
 // maxShareLinks keeps one paste from creating an unbounded number of outbounds.
-const maxShareLinks = 200
+const (
+	maxShareLinks             = 200
+	maxSubscriptionShareLinks = 2000
+)
 
 var linkStart = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*://`)
 
@@ -29,6 +32,13 @@ var linkStart = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*://`)
 // anywhere else becomes its own (invalid) entry instead of silently changing the
 // link's parameters. Scanning stops as soon as the (maxShareLinks+1)th link is seen.
 func splitShareLinks(text string) []string {
+	return splitShareLinksWithLimit(text, maxShareLinks)
+}
+
+func splitShareLinksWithLimit(text string, limit int) []string {
+	if limit <= 0 {
+		limit = maxShareLinks
+	}
 	var links []string
 	var current []string
 	inFragment := false
@@ -55,7 +65,7 @@ func splitShareLinks(text string) []string {
 			line = remaining
 			if !(inFragment && !linkStart.MatchString(token)) {
 				flush()
-				if len(links) > maxShareLinks {
+				if len(links) > limit {
 					return links
 				}
 			}
@@ -63,7 +73,7 @@ func splitShareLinks(text string) []string {
 			inFragment = inFragment || strings.Contains(token, "#")
 		}
 		flush()
-		if len(links) > maxShareLinks {
+		if len(links) > limit {
 			return links
 		}
 	}
@@ -86,9 +96,17 @@ func nextField(text string) (string, string) {
 
 // parseShareLinks converts every pasted link; failures are reported per link number.
 func parseShareLinks(text string) ([]Node, []string) {
-	links := splitShareLinks(text)
-	if len(links) > maxShareLinks {
-		return nil, []string{fmt.Sprintf("一次最多添加 %d 条链接", maxShareLinks)}
+	return parseShareLinksWithLimit(text, maxShareLinks)
+}
+
+// parseShareLinksWithLimit converts up to limit share links; failures never echo link text.
+func parseShareLinksWithLimit(text string, limit int) ([]Node, []string) {
+	if limit <= 0 {
+		limit = maxShareLinks
+	}
+	links := splitShareLinksWithLimit(text, limit)
+	if len(links) > limit {
+		return nil, []string{fmt.Sprintf("一次最多添加 %d 条链接", limit)}
 	}
 	var nodes []Node
 	var failures []string

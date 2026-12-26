@@ -24,8 +24,6 @@ import (
 )
 
 const (
-	singBoxReleasesAPI = "https://api.github.com/repos/SagerNet/sing-box/releases"
-
 	// Each release lists ~40 assets with long metadata: 15 releases is ~5 MB.
 	maxReleaseListBytes   = 12 << 20
 	releaseListPageSize   = 15
@@ -41,8 +39,15 @@ const (
 )
 
 var (
+	// Replaced in tests so GitHub release checks and installs run offline.
+	singBoxReleasesAPI = "https://api.github.com/repos/SagerNet/sing-box/releases"
+	kernelGOOS         = runtime.GOOS
+	kernelGOARCH       = runtime.GOARCH
+
 	stableTagPattern  = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 	releaseTagPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
+
+	errGitHubRateLimit = errors.New("已触发 GitHub API 速率限制（HTTP 403），建议配置环境变量 GITHUB_TOKEN 或 GH_TOKEN，或稍后重试")
 )
 
 // Release assets are named after Go's architecture names, except 32-bit arm.
@@ -60,10 +65,16 @@ type Kernel struct {
 	system string
 	dir    string
 
-	mu       sync.Mutex
-	versions map[string]cachedVersion
-	releases *KernelReleases
-	job      KernelJob
+	mu           sync.Mutex
+	ctx          context.Context
+	closed       bool
+	jobCancel    context.CancelFunc
+	wg           sync.WaitGroup
+	versions     map[string]cachedVersion
+	releases     *KernelReleases
+	releasesETag string
+	cachedAssets map[string]githubAsset
+	job          KernelJob
 }
 
 type cachedVersion struct {
@@ -97,7 +108,52 @@ type KernelJob struct {
 }
 
 func NewKernel(system, dir string) *Kernel {
-	return &Kernel{system: system, dir: dir, versions: map[string]cachedVersion{}}
+	return &Kernel{
+		system:       system,
+		dir:          dir,
+		versions:     map[string]cachedVersion{},
+		cachedAssets: map[string]githubAsset{},
+	}
+}
+
+// SetContext binds background kernel installs to the panel lifecycle context so
+// shutdown cancels in-flight downloads and switches.
+func (k *Kernel) SetContext(ctx context.Context) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.ctx = ctx
+}
+
+// Shutdown blocks new background installs, cancels any running install, and waits
+// for it to exit until ctx expires.
+func (k *Kernel) Shutdown(ctx context.Context) error {
+	k.mu.Lock()
+	k.closed = true
+	cancel := k.jobCancel
+	k.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return k.Wait(ctx)
+}
+
+// Wait blocks until all in-flight kernel install goroutines finish or ctx expires.
+func (k *Kernel) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		k.wg.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (k *Kernel) managedPath() string   { return filepath.Join(k.dir, "sing-box") }
@@ -170,9 +226,9 @@ func binaryVersion(ctx context.Context, path string) (string, error) {
 }
 
 func releaseAssetName(tag string) (string, error) {
-	arch, ok := releaseArch[runtime.GOARCH]
-	if !ok || runtime.GOOS != "linux" {
-		return "", fmt.Errorf("暂不支持在 %s/%s 上自动升级", runtime.GOOS, runtime.GOARCH)
+	arch, ok := releaseArch[kernelGOARCH]
+	if !ok || kernelGOOS != "linux" {
+		return "", fmt.Errorf("暂不支持在 %s/%s 上自动升级", kernelGOOS, kernelGOARCH)
 	}
 	// The musl build is a single static binary with every feature (naive included).
 	return fmt.Sprintf("sing-box-%s-linux-%s-musl.tar.gz", strings.TrimPrefix(tag, "v"), arch), nil
@@ -246,37 +302,171 @@ type githubRelease struct {
 	Assets      []githubAsset `json:"assets"`
 }
 
+func githubToken() string {
+	if token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); token != "" {
+		return token
+	}
+	return strings.TrimSpace(os.Getenv("GH_TOKEN"))
+}
+
 func githubHeader() http.Header {
-	return http.Header{
+	header := http.Header{
 		"Accept":               {"application/vnd.github+json"},
 		"X-Github-Api-Version": {"2022-11-28"},
 		"User-Agent":           {"sbpanel/" + version},
 	}
+	if token := githubToken(); token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
+	return header
+}
+
+type githubFetchResult struct {
+	via         string
+	etag        string
+	notModified bool
 }
 
 func (a *App) fetchGitHubJSON(ctx context.Context, rawURL string, target any) (string, error) {
-	return a.fetchWithFallback(ctx, rawURL, githubHeader(), releaseAPITimeout, func(response *http.Response) error {
-		data, err := readLimited(response.Body, maxReleaseListBytes)
-		if err != nil {
+	result, err := a.fetchGitHubJSONWithETag(ctx, rawURL, "", target)
+	if err != nil {
+		return "", err
+	}
+	return result.via, nil
+}
+
+// fetchGitHubJSONWithETag uses the same route fallback as fetchWithFallback, while
+// handling HTTP 304 ETag hits and failing fast on HTTP 403 GitHub rate limits.
+func (a *App) fetchGitHubJSONWithETag(ctx context.Context, rawURL, ifNoneMatch string, target any) (githubFetchResult, error) {
+	header := githubHeader()
+	if ifNoneMatch != "" {
+		header.Set("If-None-Match", ifNoneMatch)
+	}
+	var failures []error
+	for _, route := range a.transferRoutes() {
+		var result githubFetchResult
+		err := func() error {
+			client := newHTTPClient(route.proxy, releaseAPITimeout)
+			defer client.CloseIdleConnections()
+			return fetchGitHubRetry(ctx, client, rawURL, header, func(response *http.Response) error {
+				if response.StatusCode == http.StatusNotModified {
+					result.notModified = true
+					result.etag = strings.TrimSpace(response.Header.Get("ETag"))
+					return nil
+				}
+				data, err := readLimited(response.Body, maxReleaseListBytes)
+				if err != nil {
+					return err
+				}
+				if err := json.Unmarshal(data, target); err != nil {
+					return err
+				}
+				result.etag = strings.TrimSpace(response.Header.Get("ETag"))
+				return nil
+			})
+		}()
+		if err == nil {
+			result.via = route.name
+			return result, nil
+		}
+		if errors.Is(err, errGitHubRateLimit) {
+			return githubFetchResult{}, err
+		}
+		if ctx.Err() != nil {
+			return githubFetchResult{}, ctx.Err()
+		}
+		failures = append(failures, fmt.Errorf("%s: %w", route.name, err))
+	}
+	return githubFetchResult{}, errors.Join(failures...)
+}
+
+func fetchGitHubOnce(ctx context.Context, client *http.Client, rawURL string, header http.Header, consume func(*http.Response) error) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return stripURL(err)
+	}
+	for key, values := range header {
+		request.Header[key] = append([]string(nil), values...)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return stripURL(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden {
+		return errGitHubRateLimit
+	}
+	if response.StatusCode == http.StatusNotModified {
+		return consume(response)
+	}
+	if response.StatusCode != http.StatusOK {
+		return &httpStatusError{code: response.StatusCode}
+	}
+	return consume(response)
+}
+
+func fetchGitHubRetry(ctx context.Context, client *http.Client, rawURL string, header http.Header, consume func(*http.Response) error) error {
+	var err error
+	for attempt := 1; attempt <= fetchAttempts; attempt++ {
+		err = fetchGitHubOnce(ctx, client, rawURL, header, consume)
+		if err == nil || errors.Is(err, errGitHubRateLimit) || !transientError(err) || attempt == fetchAttempts {
 			return err
 		}
-		return json.Unmarshal(data, target)
-	})
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(retryDelay(attempt)):
+		}
+	}
+	return err
 }
 
 // CheckKernelReleases looks up the newest stable and pre-release sing-box versions.
 // It only runs when asked: nothing in sbpanel polls GitHub on its own.
 func (a *App) CheckKernelReleases(ctx context.Context) error {
+	a.kernel.mu.Lock()
+	ifNoneMatch := ""
+	if a.kernel.releases != nil && a.kernel.releasesETag != "" {
+		ifNoneMatch = a.kernel.releasesETag
+	}
+	a.kernel.mu.Unlock()
+
 	var releases []githubRelease
 	// Pre-releases come out every few days, so the newest stable is always within one page.
-	via, err := a.fetchGitHubJSON(ctx, singBoxReleasesAPI+"?per_page="+strconv.Itoa(releaseListPageSize), &releases)
+	fetched, err := a.fetchGitHubJSONWithETag(ctx, singBoxReleasesAPI+"?per_page="+strconv.Itoa(releaseListPageSize), ifNoneMatch, &releases)
 	if err != nil {
 		return fmt.Errorf("获取 sing-box 版本列表失败: %w", err)
 	}
-	result := &KernelReleases{CheckedAt: time.Now(), Via: via}
+	if fetched.notModified {
+		a.kernel.mu.Lock()
+		if a.kernel.releases != nil {
+			updated := *a.kernel.releases
+			updated.CheckedAt = time.Now()
+			updated.Via = fetched.via
+			a.kernel.releases = &updated
+			if fetched.etag != "" {
+				a.kernel.releasesETag = fetched.etag
+			}
+			a.kernel.mu.Unlock()
+			return nil
+		}
+		a.kernel.mu.Unlock()
+		return errors.New("获取 sing-box 版本列表失败: 服务器返回 HTTP 304 但本地没有缓存版本信息")
+	}
+
+	result := &KernelReleases{CheckedAt: time.Now(), Via: fetched.via}
+	cachedAssets := map[string]githubAsset{}
 	for _, release := range releases {
 		if release.Draft {
 			continue
+		}
+		if assetName, err := releaseAssetName(release.TagName); err == nil {
+			for _, asset := range release.Assets {
+				if asset.Name == assetName {
+					cachedAssets[release.TagName] = asset
+					break
+				}
+			}
 		}
 		entry := &KernelRelease{Tag: release.TagName, Version: strings.TrimPrefix(release.TagName, "v"), PublishedAt: release.PublishedAt}
 		if !release.Prerelease && stableTagPattern.MatchString(release.TagName) && result.Stable == nil {
@@ -291,6 +481,8 @@ func (a *App) CheckKernelReleases(ctx context.Context) error {
 	}
 	a.kernel.mu.Lock()
 	a.kernel.releases = result
+	a.kernel.releasesETag = fetched.etag
+	a.kernel.cachedAssets = cachedAssets
 	a.kernel.mu.Unlock()
 	return nil
 }
@@ -307,27 +499,44 @@ func (a *App) StartKernelInstall(tag string) error {
 	}
 	k := a.kernel
 	k.mu.Lock()
+	if k.closed {
+		k.mu.Unlock()
+		return fmt.Errorf("面板正在退出，无法启动内核升级: %w", context.Canceled)
+	}
+	baseCtx := k.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		k.mu.Unlock()
+		return fmt.Errorf("面板正在退出，无法启动内核升级: %w", err)
+	}
 	if k.job.Running {
 		k.mu.Unlock()
 		return errors.New("已经有一个升级任务在进行")
 	}
+	jobCtx, cancel := context.WithTimeout(baseCtx, kernelDownloadTimeout)
+	k.jobCancel = cancel
 	k.job = KernelJob{Running: true, Tag: tag, Stage: "准备中"}
+	// Add under k.mu so Shutdown cannot race WaitGroup.Wait with a new Add.
+	k.wg.Add(1)
 	k.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), kernelDownloadTimeout)
+		defer k.wg.Done()
 		defer cancel()
-		message, err := a.installKernel(ctx, tag)
+		message, err := a.installKernel(jobCtx, tag)
 		now := time.Now()
-		k.updateJob(func(job *KernelJob) {
-			job.Running = false
-			job.Stage = ""
-			job.FinishedAt = &now
-			job.Message = message
-			if err != nil {
-				job.Error = err.Error()
-			}
-		})
+		k.mu.Lock()
+		k.jobCancel = nil
+		k.job.Running = false
+		k.job.Stage = ""
+		k.job.FinishedAt = &now
+		k.job.Message = message
+		if err != nil {
+			k.job.Error = err.Error()
+		}
+		k.mu.Unlock()
 		if err != nil {
 			log.Printf("安装 sing-box %s 失败: %v", tag, err)
 		} else {
@@ -338,6 +547,9 @@ func (a *App) StartKernelInstall(tag string) error {
 }
 
 func (a *App) installKernel(ctx context.Context, tag string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	k := a.kernel
 	if err := os.MkdirAll(k.dir, 0o700); err != nil {
 		return "", err
@@ -347,15 +559,34 @@ func (a *App) installKernel(ctx context.Context, tag string) (string, error) {
 		return "", err
 	}
 
-	k.updateJob(func(job *KernelJob) { job.Stage = "获取版本信息" })
-	var release githubRelease
-	if _, err := a.fetchGitHubJSON(ctx, singBoxReleasesAPI+"/tags/"+tag, &release); err != nil {
-		return "", fmt.Errorf("获取版本 %s 的信息失败: %w", tag, err)
-	}
 	var asset *githubAsset
-	for i := range release.Assets {
-		if release.Assets[i].Name == assetName {
-			asset = &release.Assets[i]
+	k.mu.Lock()
+	if cached, ok := k.cachedAssets[tag]; ok && cached.Name == assetName && cached.BrowserDownloadURL != "" {
+		copied := cached
+		asset = &copied
+	}
+	k.mu.Unlock()
+
+	if asset == nil {
+		k.updateJob(func(job *KernelJob) { job.Stage = "获取版本信息" })
+		var release githubRelease
+		if _, err := a.fetchGitHubJSON(ctx, singBoxReleasesAPI+"/tags/"+tag, &release); err != nil {
+			return "", fmt.Errorf("获取版本 %s 的信息失败: %w", tag, err)
+		}
+		for i := range release.Assets {
+			if release.Assets[i].Name == assetName {
+				copied := release.Assets[i]
+				asset = &copied
+				break
+			}
+		}
+		if asset != nil {
+			k.mu.Lock()
+			if k.cachedAssets == nil {
+				k.cachedAssets = map[string]githubAsset{}
+			}
+			k.cachedAssets[tag] = *asset
+			k.mu.Unlock()
 		}
 	}
 	if asset == nil {
@@ -424,8 +655,21 @@ func (a *App) installKernel(ctx context.Context, tag string) (string, error) {
 	return fmt.Sprintf("sing-box 已升级到 %s（通过%s下载，SHA-256 校验通过）", gotVersion, via), nil
 }
 
+func shortDigest(digest string) string {
+	if len(digest) > 12 {
+		return digest[:12]
+	}
+	return digest
+}
+
 // downloadVerified streams body into path while hashing it, and rejects a mismatch.
 func downloadVerified(body io.Reader, path, wantSHA256 string, progress func(int64)) error {
+	if len(wantSHA256) != sha256.Size*2 {
+		return errors.New("期望的 SHA-256 摘要格式无效")
+	}
+	if _, err := hex.DecodeString(wantSHA256); err != nil {
+		return errors.New("期望的 SHA-256 摘要格式无效")
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -444,7 +688,7 @@ func downloadVerified(body io.Reader, path, wantSHA256 string, progress func(int
 		return errors.New("安装包太大")
 	}
 	if got := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(got, wantSHA256) {
-		return fmt.Errorf("SHA-256 不一致（期望 %s，实际 %s）", wantSHA256[:12], got[:12])
+		return fmt.Errorf("SHA-256 不一致（期望 %s，实际 %s）", shortDigest(wantSHA256), shortDigest(got))
 	}
 	return nil
 }
@@ -457,7 +701,7 @@ type progressWriter struct {
 
 func (w *progressWriter) Write(data []byte) (int, error) {
 	w.total += int64(len(data))
-	if time.Since(w.reported) > 300*time.Millisecond {
+	if w.report != nil && time.Since(w.reported) > 300*time.Millisecond {
 		w.reported = time.Now()
 		w.report(w.total)
 	}
@@ -481,6 +725,7 @@ func extractFromTarball(archive, name, destination string, mode os.FileMode) err
 	if err != nil {
 		return err
 	}
+	defer gzipReader.Close()
 	reader := tar.NewReader(gzipReader)
 	for {
 		header, err := reader.Next()
@@ -566,6 +811,9 @@ func (a *App) switchKernel(ctx context.Context, next string, swap func() (undo f
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	state := a.store.Snapshot()
 	if hasSelectableNodes(state) {
 		checker := &singBoxChecker{binary: fixedBinary(next), tempDir: a.tempDir}
@@ -573,14 +821,27 @@ func (a *App) switchKernel(ctx context.Context, next string, swap func() (undo f
 			return fmt.Errorf("新内核不接受当前配置，没有切换: %w", err)
 		}
 	}
+	// Avoid stopping or spawning sing-box once panel shutdown has cancelled ctx.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if err := a.core.Stop(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	undo, err := swap()
 	if err != nil {
-		_ = a.apply(ctx, true)
+		if ctx.Err() == nil {
+			_ = a.apply(ctx, true)
+		}
 		return fmt.Errorf("替换内核文件失败: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = undo()
+		return err
 	}
 	err = a.apply(ctx, true)
 	if err == nil {
@@ -590,6 +851,9 @@ func (a *App) switchKernel(ctx context.Context, next string, swap func() (undo f
 	_ = a.core.Stop()
 	if undoErr := undo(); undoErr != nil {
 		return fmt.Errorf("新内核启动失败: %v；恢复旧内核也失败: %w", err, undoErr)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("新内核启动失败，面板正在退出，已恢复旧内核: %w", ctxErr)
 	}
 	if restartErr := a.apply(ctx, true); restartErr != nil {
 		return fmt.Errorf("新内核启动失败: %v；旧内核也没能启动: %w", err, restartErr)

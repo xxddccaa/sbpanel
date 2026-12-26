@@ -2,6 +2,31 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v0.5.0] - 2026-12-26
+
+### 新功能
+- Clash / Mihomo YAML 订阅解析：零第三方依赖提取顶层 `proxies:` 节点（单次最多 2000 个），并对锚点、别名、合并键展开及序列化结果施加 `32 MiB` 字节预算防内存放大
+- 分享链接列表订阅：支持整份明文或 Base64 编码的分享链接订阅（单次最多 2000 条），单条不支持或含不安全字段的链接会跳过并提示
+- 订阅流量与到期时间展示：解析 `Subscription-Userinfo` 响应头并在网页端显示；新增订阅排除关键词过滤，过滤“剩余流量”“到期时间”等非节点条目
+- 实时连接监控与网速：通过 Clash API `/connections` 查看当前连接列表与上传/下载网速，支持关闭单个或全部连接
+- 日志增量刷新：新增 `GET /api/logs?since=<seq>`，只拉取新增日志行
+- 节点收藏与筛选：新增节点收藏置顶（`POST /api/favorites`）、仅看可用节点、测速并选最快，以及节点搜索与排序
+- 新增终端子命令：`sbpanel env [--unset]` 输出或取消代理环境变量；`sbpanel switch [--list|--auto|--fastest|<关键词>]` 支持列表查看、切回自动、测速选最快、按关键词或交互切换节点
+- 配置一键导出与导入备份（`/api/backup` 与 `/api/backup/import`）：涵盖订阅、手动节点、代理设置与收藏，导入前完整校验，启动失败自动回滚
+
+### 安全
+- 新增来源 IP / 网段白名单：`--allowed-cidrs` 或 `SBPANEL_ALLOWED_CIDRS`（直接校验 TCP 对端地址，忽略 `X-Forwarded-For`；配置非法时拒绝所有访问；放行本机回环 `/api/health` 探活）
+- 查看 `/api/config` 生成的配置时，密码、UUID、密钥、公钥、`short_id`、`token` 等敏感字段自动打码，并禁止缓存
+- `sing-box` 原始输出日志（`stdout`/`stderr`）与 `sing-box check` 报错完成内容级敏感凭据与认证头脱敏；所有 Clash API 报错将内部 `secret` 脱敏为 `[REDACTED]`；订阅下载与分享链接解析报错剥离地址与链接原文
+- 阻断订阅 JSON 宿主机路径读取注入，加固订阅拉取 SSRF 与降级重定向防护，完善 `Host` 头校验
+
+### 修复与改进
+- 复用 Clash HTTP 客户端并持久化可中断退避重启，消除 `App.Select` 重复 `sing-box check` 性能瓶颈，修复退出/自升级孤儿 `sing-box` 进程竞态与备份导入并发覆写
+- 修复 `sbpanel listen` 同端口切换监听地址失败与回滚、`bypassChina` 新机启动竞态、`sbpanel update` 在 `/tmp noexec` 主机失败及 SemVer 预发布比较错误
+- 内核异步升级绑定退出上下文并缓存 GitHub Release 资产元数据以规避 403 限流；补齐 Supervisor 停机强杀兜底与无 systemd 日志安全读取/轮转
+- 修复 Web 面板轮询竞态、代理导出命令提示、日志选区重置、规则状态刷新与焦点保持问题，补齐无障碍支持
+- 加固 CI（启用 `-race` 与真实 `sing-box 1.14.11` 校验）、修复 macOS `make dist` 校验和兼容，单元测试语句覆盖率提升至 83%+
+
 ## [v0.4.0] - 2026-12-09
 
 ### 新功能

@@ -30,32 +30,131 @@ const (
 
 // Core supervises one sing-box child process and talks to its clash API.
 type Core struct {
-	binary     func() string // resolved at every start, so a kernel switch applies on restart
-	configPath string
-	workDir    string
-	clashAddr  string
-	secret     string
+	binary       func() string // resolved at every start, so a kernel switch applies on restart
+	configPath   string
+	workDir      string
+	clashAddr    string
+	secret       string
+	backoffMin   time.Duration
+	backoffMax   time.Duration
+	healthyAfter time.Duration
 
-	mu         sync.Mutex
-	command    *exec.Cmd
-	done       chan struct{}
-	wanted     bool
-	startedAt  time.Time
-	lastExit   string
-	restartGen int
+	mu           sync.Mutex
+	httpClient   *http.Client
+	command      *exec.Cmd
+	done         chan struct{}
+	wanted       bool
+	startedAt    time.Time
+	lastExit     string
+	restartGen   int
+	restartDelay time.Duration
+	stopCh       chan struct{}
 
 	logs *lineBuffer
 }
 
+func newClashHTTPClient() *http.Client {
+	// Reuse loopback keep-alive connections and never route Clash API calls through proxy env vars.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = (&net.Dialer{Timeout: 3 * time.Second}).DialContext
+	transport.IdleConnTimeout = 30 * time.Second
+	transport.MaxIdleConnsPerHost = 16
+	return &http.Client{Transport: transport}
+}
+
 func NewCore(binary func() string, configPath, workDir, clashAddr, secret string) *Core {
-	return &Core{
-		binary:     binary,
-		configPath: configPath,
-		workDir:    workDir,
-		clashAddr:  clashAddr,
-		secret:     secret,
-		logs:       newLineBuffer(logBufferLines),
+	core := &Core{
+		binary:       binary,
+		configPath:   configPath,
+		workDir:      workDir,
+		clashAddr:    clashAddr,
+		secret:       secret,
+		httpClient:   newClashHTTPClient(),
+		backoffMin:   restartBackoffMin,
+		backoffMax:   restartBackoffMax,
+		healthyAfter: healthyRunTime,
+		logs:         newLineBuffer(logBufferLines),
 	}
+	if secret != "" {
+		core.refreshLogSecrets()
+	}
+	return core
+}
+
+func (c *Core) refreshLogSecrets() {
+	if c.logs == nil {
+		return
+	}
+	var secrets []string
+	if c.configPath != "" {
+		if data, err := os.ReadFile(c.configPath); err == nil {
+			secrets = extractConfigSecrets(data)
+		}
+	}
+	if c.secret != "" {
+		secrets = append(secrets, c.secret)
+	}
+	c.logs.SetSecrets(secrets)
+}
+
+func (c *Core) clashHTTPClient() *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.httpClient == nil {
+		// CLI helpers construct &Core{clashAddr: ...} directly without NewCore.
+		c.httpClient = newClashHTTPClient()
+	}
+	return c.httpClient
+}
+
+func (c *Core) minBackoff() time.Duration {
+	if c.backoffMin > 0 {
+		return c.backoffMin
+	}
+	return restartBackoffMin
+}
+
+func (c *Core) maxBackoff() time.Duration {
+	if c.backoffMax > 0 {
+		return c.backoffMax
+	}
+	return restartBackoffMax
+}
+
+func (c *Core) healthyWindow() time.Duration {
+	if c.healthyAfter > 0 {
+		return c.healthyAfter
+	}
+	return healthyRunTime
+}
+
+func (c *Core) advanceGenerationLocked() {
+	c.restartGen++
+	c.restartDelay = 0
+	if c.stopCh != nil {
+		close(c.stopCh)
+		c.stopCh = nil
+	}
+}
+
+func (c *Core) stopChannelLocked() chan struct{} {
+	if c.stopCh == nil {
+		c.stopCh = make(chan struct{})
+	}
+	return c.stopCh
+}
+
+func (c *Core) nextRestartDelayLocked(ranFor time.Duration) time.Duration {
+	if ranFor >= c.healthyWindow() {
+		c.restartDelay = 0
+	}
+	if c.restartDelay == 0 {
+		c.restartDelay = c.minBackoff()
+	} else {
+		c.restartDelay = min(c.restartDelay*2, c.maxBackoff())
+	}
+	return c.restartDelay
 }
 
 type CoreStatus struct {
@@ -89,11 +188,12 @@ func (c *Core) Running() bool {
 func (c *Core) Start(ctx context.Context) error {
 	c.mu.Lock()
 	c.wanted = true
-	c.restartGen++
+	c.restartDelay = 0
 	if c.command != nil {
 		c.mu.Unlock()
 		return nil
 	}
+	c.advanceGenerationLocked()
 	err := c.spawnLocked()
 	c.mu.Unlock()
 	if err != nil {
@@ -105,7 +205,7 @@ func (c *Core) Start(ctx context.Context) error {
 func (c *Core) Stop() error {
 	c.mu.Lock()
 	c.wanted = false
-	c.restartGen++
+	c.advanceGenerationLocked()
 	c.mu.Unlock()
 	return c.terminate()
 }
@@ -114,7 +214,7 @@ func (c *Core) Stop() error {
 func (c *Core) Restart(ctx context.Context) error {
 	c.mu.Lock()
 	c.wanted = true
-	c.restartGen++
+	c.advanceGenerationLocked()
 	c.mu.Unlock()
 	if err := c.terminate(); err != nil {
 		return err
@@ -134,8 +234,11 @@ func (c *Core) Restart(ctx context.Context) error {
 
 func (c *Core) terminate() error {
 	c.mu.Lock()
-	command, done := c.command, c.done
+	command, done, client := c.command, c.done, c.httpClient
 	c.mu.Unlock()
+	if client != nil {
+		defer client.CloseIdleConnections()
+	}
 	if command == nil {
 		return nil
 	}
@@ -162,6 +265,8 @@ func (c *Core) spawnLocked() error {
 	if binary == "" {
 		return errors.New("找不到 sing-box 可执行文件")
 	}
+	// Refresh before starting the child so even its earliest log lines are scrubbed.
+	c.refreshLogSecrets()
 	command := exec.Command(binary, "--disable-color", "run", "-c", c.configPath, "-D", c.workDir)
 	command.Dir = c.workDir
 	command.Stdout = c.logs
@@ -193,26 +298,54 @@ func (c *Core) wait(command *exec.Cmd, done chan struct{}, generation int) {
 
 	c.mu.Lock()
 	ranFor := time.Since(c.startedAt)
+	if ranFor >= c.healthyWindow() {
+		c.restartDelay = 0
+	}
 	c.command = nil
 	c.done = nil
 	c.lastExit = exit
+	client := c.httpClient
 	shouldRestart := c.wanted && c.restartGen == generation
+	var stopCh chan struct{}
+	if shouldRestart {
+		stopCh = c.stopChannelLocked()
+	}
 	c.mu.Unlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 	close(done)
 
 	if shouldRestart {
-		go c.restartAfterCrash(generation, ranFor)
+		go c.restartAfterCrash(generation, ranFor, stopCh)
 	}
 }
 
 // restartAfterCrash restarts an unexpectedly exited core, backing off while it keeps crashing.
-func (c *Core) restartAfterCrash(generation int, ranFor time.Duration) {
-	delay := restartBackoffMin
+func (c *Core) restartAfterCrash(generation int, ranFor time.Duration, stopCh <-chan struct{}) {
 	for {
-		if ranFor >= healthyRunTime {
-			delay = restartBackoffMin
+		c.mu.Lock()
+		if !c.wanted || c.restartGen != generation || c.command != nil {
+			c.mu.Unlock()
+			return
 		}
-		time.Sleep(delay)
+		delay := c.nextRestartDelayLocked(ranFor)
+		c.mu.Unlock()
+		ranFor = 0
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-stopCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		}
+
 		c.mu.Lock()
 		if !c.wanted || c.restartGen != generation || c.command != nil {
 			c.mu.Unlock()
@@ -225,8 +358,6 @@ func (c *Core) restartAfterCrash(generation int, ranFor time.Duration) {
 			return
 		}
 		c.logs.Write([]byte(fmt.Sprintf("[sbpanel] %s\n", err)))
-		delay = min(delay*2, restartBackoffMax)
-		ranFor = 0
 	}
 }
 
@@ -304,20 +435,19 @@ func (c *Core) clashRequest(ctx context.Context, method, path string, body any, 
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return c.sanitizeError(err)
 		}
 		reader = bytes.NewReader(data)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, "http://"+c.clashAddr+path, reader)
 	if err != nil {
-		return err
+		return c.sanitizeError(err)
 	}
 	request.Header.Set("Authorization", "Bearer "+c.secret)
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}}
-	response, err := client.Do(request)
+	response, err := c.clashHTTPClient().Do(request)
 	if err != nil {
 		return errCoreNotRunning
 	}
@@ -331,10 +461,10 @@ func (c *Core) clashRequest(ctx context.Context, method, path string, body any, 
 		if message.Message == "" {
 			message.Message = response.Status
 		}
-		return &clashError{status: response.StatusCode, message: message.Message}
+		return c.sanitizeError(&clashError{status: response.StatusCode, message: message.Message})
 	}
 	if result != nil && len(data) > 0 {
-		return json.Unmarshal(data, result)
+		return c.sanitizeError(json.Unmarshal(data, result))
 	}
 	return nil
 }
@@ -384,15 +514,31 @@ func (c *Core) Group(ctx context.Context, tag string) (*ProxyGroup, error) {
 
 func (c *Core) Logs() []string { return c.logs.Lines() }
 
+func (c *Core) LogsSince(since uint64) ([]string, uint64) {
+	if c.logs == nil {
+		return []string{}, 0
+	}
+	return c.logs.LinesSince(since)
+}
+
 // lineBuffer is an io.Writer that keeps the last N complete lines.
 type lineBuffer struct {
 	mu      sync.Mutex
 	limit   int
 	lines   []string
 	partial []byte
+	nextSeq uint64
+	secrets []string
 }
 
 func newLineBuffer(limit int) *lineBuffer { return &lineBuffer{limit: limit} }
+
+func (b *lineBuffer) SetSecrets(secrets []string) {
+	normalized := normalizeSecrets(secrets)
+	b.mu.Lock()
+	b.secrets = normalized
+	b.mu.Unlock()
+}
 
 func (b *lineBuffer) Write(data []byte) (int, error) {
 	b.mu.Lock()
@@ -404,9 +550,13 @@ func (b *lineBuffer) Write(data []byte) (int, error) {
 			break
 		}
 		line := strings.TrimRight(stripANSI(string(b.partial[:index])), "\r")
+		line = redactLogLineNormalized(line, b.secrets)
 		b.partial = b.partial[index+1:]
 		b.lines = append(b.lines, line)
-		if len(b.lines) > b.limit {
+		b.nextSeq++
+		if b.limit <= 0 {
+			b.lines = b.lines[:0]
+		} else if len(b.lines) > b.limit {
 			b.lines = b.lines[len(b.lines)-b.limit:]
 		}
 	}
@@ -420,4 +570,20 @@ func (b *lineBuffer) Lines() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]string(nil), b.lines...)
+}
+
+func (b *lineBuffer) LinesSince(since uint64) ([]string, uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if since >= b.nextSeq || len(b.lines) == 0 {
+		return []string{}, b.nextSeq
+	}
+	oldest := b.nextSeq - uint64(len(b.lines))
+	start := 0
+	if since > oldest {
+		start = int(since - oldest)
+	}
+	out := make([]string, len(b.lines)-start)
+	copy(out, b.lines[start:])
+	return out, b.nextSeq
 }

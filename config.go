@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -45,7 +47,9 @@ type buildInput struct {
 	ClashSecret string
 	Excluded    map[nodeKey]string
 	// RuleSetDir holds the downloaded China rule-set files used when Settings.BypassChina is on.
-	RuleSetDir string
+	RuleSetDir        string
+	RuleSetsUpdatedAt time.Time
+	KernelStamp       string
 }
 
 type builtConfig struct {
@@ -294,7 +298,7 @@ func dnsServerOptions(value string) ([]any, error) {
 	server := map[string]any{"type": parsed.Scheme, "tag": tagDNSDirect, "server": parsed.Hostname()}
 	if port := parsed.Port(); port != "" {
 		number, err := strconv.Atoi(port)
-		if err != nil {
+		if err != nil || number < 1 || number > 65535 {
 			return nil, fmt.Errorf("DNS 端口不对: %s", port)
 		}
 		server["server_port"] = number
@@ -365,7 +369,9 @@ func (c *singBoxChecker) Check(ctx context.Context, config []byte) error {
 	if message == "" {
 		message = err.Error()
 	}
-	return &checkError{message: strings.ReplaceAll(message, file.Name(), filepath.Base(file.Name()))}
+	message = strings.ReplaceAll(message, file.Name(), filepath.Base(file.Name()))
+	message = redactLogLine(message, extractConfigSecrets(config))
+	return &checkError{message: message}
 }
 
 type checkError struct{ message string }
@@ -403,13 +409,125 @@ func friendlyCheckError(message string) string {
 	return "sing-box 拒绝了这个节点: " + line
 }
 
+func cloneExcluded(src map[nodeKey]string) map[nodeKey]string {
+	dst := make(map[nodeKey]string, len(src))
+	for key, reason := range src {
+		dst[key] = reason
+	}
+	return dst
+}
+
+// checkFingerprint hashes every build input that can affect sing-box check validity
+// except Selected (which only changes selector.default) and Excluded, so Select can
+// safely reuse validated exclusions when nothing else changed.
+func (input buildInput) checkFingerprint() string {
+	hasher := sha256.New()
+	var buf [8]byte
+	writeUint64 := func(v uint64) {
+		binary.BigEndian.PutUint64(buf[:], v)
+		hasher.Write(buf[:])
+	}
+	writeStr := func(s string) {
+		writeUint64(uint64(len(s)))
+		hasher.Write([]byte(s))
+	}
+	writeBytes := func(b []byte) {
+		writeUint64(uint64(len(b)))
+		hasher.Write(b)
+	}
+	writeBool := func(v bool) {
+		if v {
+			hasher.Write([]byte{1})
+		} else {
+			hasher.Write([]byte{0})
+		}
+	}
+
+	s := input.Settings
+	writeStr(s.ListenAddr)
+	writeUint64(uint64(s.ListenPort))
+	writeStr(s.ProxyUser)
+	writeStr(s.ProxyPass)
+	writeStr(s.DNSServer)
+	writeStr(s.DNSStrategy)
+	writeStr(s.TestURL)
+	writeStr(s.LogLevel)
+	writeBool(s.BypassChina)
+
+	writeStr(input.ClashAddr)
+	writeStr(input.ClashSecret)
+	writeStr(input.RuleSetDir)
+	writeStr(input.KernelStamp)
+
+	writeBool(!input.RuleSetsUpdatedAt.IsZero())
+	if !input.RuleSetsUpdatedAt.IsZero() {
+		writeUint64(uint64(input.RuleSetsUpdatedAt.UTC().UnixNano()))
+	}
+	for _, spec := range chinaRuleSets {
+		writeStr(spec.Tag)
+		path := ruleSetPath(input.RuleSetDir, spec.Tag)
+		info, err := os.Stat(path)
+		if err != nil {
+			writeBool(false)
+			continue
+		}
+		writeBool(true)
+		writeUint64(uint64(info.Size()))
+		writeUint64(uint64(info.ModTime().UnixNano()))
+		// Coarse filesystem mtime ticks can miss same-size in-place rewrites when BypassChina is active.
+		if s.BypassChina {
+			if file, openErr := os.Open(path); openErr == nil {
+				fileHash := sha256.New()
+				_, copyErr := io.Copy(fileHash, file)
+				file.Close()
+				writeBool(copyErr == nil)
+				if copyErr == nil {
+					writeBytes(fileHash.Sum(nil))
+				}
+			} else {
+				writeBool(false)
+			}
+		}
+	}
+
+	writeUint64(uint64(len(input.Subs)))
+	for _, sub := range input.Subs {
+		if sub == nil {
+			writeBool(false)
+			continue
+		}
+		writeBool(true)
+		writeStr(sub.ID)
+		writeStr(sub.Name)
+		writeStr(sub.Kind)
+		writeUint64(uint64(len(sub.Nodes)))
+		for _, node := range sub.Nodes {
+			writeStr(node.Tag)
+			writeStr(node.Type)
+			writeBool(node.Helper)
+			writeBytes(node.Raw)
+		}
+	}
+
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// buildFromExcluded rebuilds the config with an already-validated exclusion set,
+// skipping repeated sing-box check invocations when only selector.default changed.
+func buildFromExcluded(input buildInput, excluded map[nodeKey]string) (*builtConfig, map[nodeKey]string, error) {
+	resolved := excludeDependents(input.Subs, excluded)
+	input.Excluded = resolved
+	built, err := generateConfig(input)
+	if err != nil {
+		return nil, resolved, err
+	}
+	return built, resolved, nil
+}
+
 // buildChecked generates a config and drops nodes that sing-box rejects, one at a time,
 // so a single unsupported node cannot take the whole subscription down with it.
 func buildChecked(ctx context.Context, checker Checker, input buildInput) (*builtConfig, map[nodeKey]string, error) {
-	excluded := map[nodeKey]string{}
-	for key, reason := range input.Excluded {
-		excluded[key] = reason
-	}
+	excluded := cloneExcluded(input.Excluded)
 	totalNodes := 0
 	for _, sub := range input.Subs {
 		totalNodes += len(sub.Nodes)

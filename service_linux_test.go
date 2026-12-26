@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,5 +74,48 @@ func TestRunningPanelDefaultDataDir(t *testing.T) {
 	panel.OtherUser = true
 	if panel.uses(defaultDataDir()) {
 		t.Fatal("another user's default is not ours")
+	}
+}
+
+func TestFindRunningPanelProcessMetrics(t *testing.T) {
+	dir := t.TempDir()
+	pid := startFakeServe(t, dir, nil, "--data", "metricsdata")
+	if !processAlive(pid) {
+		t.Fatalf("expected pid %d to be alive", pid)
+	}
+	started := processStartTime(pid)
+	if started.IsZero() || started.After(time.Now().Add(time.Minute)) {
+		t.Fatalf("unexpected start time %v", started)
+	}
+	if rss := processTreeRSS(pid); rss <= 0 {
+		t.Fatalf("processTreeRSS(%d) = %d, want > 0", pid, rss)
+	}
+}
+
+func TestPanelDirectManagerLogsWithoutTail(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "sbpanel.log")
+	if err := os.WriteFile(logPath, []byte("l1\nl2\nl3\nl4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := writeLastLines(&buf, logPath, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != "l3\nl4\n" {
+		t.Fatalf("writeLastLines = %q, want %q", got, "l3\nl4\n")
+	}
+	// With PATH cleared, directManager.Logs falls back to printLastLines.
+	t.Setenv("PATH", "")
+	m := directManager{l: layout{LogFile: logPath, DataDir: dir}}
+	if err := m.Logs(false, 2); err != nil {
+		t.Fatalf("Logs without tail failed: %v", err)
+	}
+	if err := m.Logs(false, -1); err != nil {
+		t.Fatalf("Logs with negative count failed: %v", err)
+	}
+	missing := directManager{l: layout{LogFile: filepath.Join(dir, "missing.log"), DataDir: dir}}
+	if err := missing.Logs(false, 10); err == nil || !strings.Contains(err.Error(), "还没有日志") {
+		t.Fatalf("missing log error = %v", err)
 	}
 }
